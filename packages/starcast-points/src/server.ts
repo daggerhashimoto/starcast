@@ -1,7 +1,8 @@
 /**
  * The public, read-only API.
  *
- *   GET /v1/health
+ *   GET /v1/health   always 200: it is the index that is unwell and not this server. Look at `ok`
+ *   GET /v1/ready    the same reply, but with 503 while the index is stale
  *   GET /v1/epochs
  *   GET /v1/epochs/:epochId/leaderboard?role=seller|buyer&limit=50
  *   GET /v1/epochs/:epochId/audit
@@ -110,7 +111,8 @@ export class PointsServer {
     response.on("error", () => response.destroy());
     if (this.#cors.handle(request, response)) return;
     try {
-      sendJson(response, 200, this.#route(request));
+      const body = this.#route(request, response);
+      sendJson(response, response.statusCode, body);
     } catch (err) {
       const error = toHttpError(err);
       if (error.status === 500) {
@@ -122,10 +124,16 @@ export class PointsServer {
     }
   }
 
-  #route(request: IncomingMessage): unknown {
+  /** The reply is sent with 200, unless this sets another status. */
+  #route(request: IncomingMessage, response: ServerResponse): unknown {
     if (request.method !== "GET") throw new HttpError(405, "method_not_allowed", "Use GET");
     const [path, query] = (request.url ?? "/").split("?", 2) as [string, string | undefined];
     if (path === "/v1/health") return this.#health();
+    if (path === "/v1/ready") {
+      const health = this.#health();
+      if (health.stale) response.statusCode = 503;
+      return health;
+    }
     if (path === "/v1/epochs") return this.#epochs();
     const epochRoute = /^\/v1\/epochs\/([^/]+)\/(leaderboard|audit)$/.exec(path);
     if (epochRoute) {
@@ -139,7 +147,6 @@ export class PointsServer {
     throw new HttpError(404, "not_found", "No such route");
   }
 
-  /** Always 200, as it is the index that is unwell and not this server. Look at `ok`. */
   #health() {
     const { maxStaleSec = DEFAULT_MAX_STALE_SEC, status } = this.options;
     const { cursor, indexed_through_unix } = this.store.cursor;

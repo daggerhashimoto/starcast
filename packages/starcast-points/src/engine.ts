@@ -1,6 +1,7 @@
 /** Runs the whole service: index, audit, score, and close each epoch once it is over. */
 
 import { type AuditOptions, auditEpoch, collectTransferGraph } from "./audit.js";
+import { DEFAULT_CALL_TIMEOUT_MS, DEFAULT_ROUND_TIMEOUT_MS, DeadlineError, within } from "./deadline.js";
 import { type Epoch, epochAt, epochById } from "./epochs.js";
 import { type DirectoryTelemetrySource, type EventSource, Indexer } from "./indexer.js";
 import { scoreEpoch } from "./scoring.js";
@@ -22,6 +23,10 @@ export interface PointsEngineOptions {
   auditIntervalSec?: number;
   /** Wait after the end of an epoch, so that Horizon has seen all of it too. */
   finalizeDelaySec?: number;
+  /** For each call to the RPC, Horizon or the directory. */
+  callTimeoutMs?: number;
+  /** For a whole round. An audit that needs longer than this never gets done. */
+  roundTimeoutMs?: number;
   now?: () => number;
   log?: (message: string) => void;
 }
@@ -40,18 +45,24 @@ export interface SyncStatus {
 const RETRY_SEC = 60;
 /** The directory probes an offering a few times an hour. */
 const TELEMETRY_INTERVAL_SEC = 300;
+/** A round that is given up on stops at once. Should it not, the next one does not wait for it. */
+const UNWIND_MS = 1_000;
 
 export class PointsEngine {
   readonly #indexer: Indexer;
   readonly #now: () => number;
   readonly #log: (message: string) => void;
+  readonly #callTimeoutMs: number;
+  readonly #roundTimeoutMs: number;
   /** Epochs whose last audit failed, and when to try again. */
   readonly #retryAt = new Map<string, number>();
   #telemetryAt = 0;
   #status: Omit<SyncStatus, "failedAudits"> = { hasTried: false, lastSyncError: null, consecutiveSyncErrors: 0 };
 
   constructor(private readonly options: PointsEngineOptions) {
-    this.#indexer = new Indexer(options.store, options.events, options.telemetry ?? null);
+    this.#callTimeoutMs = options.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
+    this.#roundTimeoutMs = options.roundTimeoutMs ?? DEFAULT_ROUND_TIMEOUT_MS;
+    this.#indexer = new Indexer(options.store, options.events, options.telemetry ?? null, this.#callTimeoutMs);
     this.#now = options.now ?? (() => Math.floor(Date.now() / 1_000));
     this.#log = options.log ?? (() => {});
   }
@@ -63,27 +74,45 @@ export class PointsEngine {
   /**
    * One round. A step that fails is logged and tried again later, and does not stop the others. Only
    * a data directory that belongs to something else makes it throw.
+   *
+   * It always ends: what is not done at the deadline is given up on, and left to the next round.
    */
   async tick(): Promise<void> {
-    const syncError = await this.#attempt("Reading events", () => this.#indexer.syncEvents());
+    const what = "The round";
+    let round: Promise<void> = Promise.resolve();
+    try {
+      await within((signal) => (round = this.#round(signal)), { ms: this.#roundTimeoutMs, what });
+    } catch (err) {
+      if (!(err instanceof DeadlineError)) throw err;
+      this.#log(`${err.message}. The next one goes on from here`);
+      // So that it has noted what failed before the next round looks at that.
+      await within(() => round, { ms: UNWIND_MS, what }).catch(() => {});
+    }
+  }
+
+  async #round(signal: AbortSignal): Promise<void> {
+    const syncError = await this.#attempt("Reading events", () => this.#indexer.syncEvents(signal));
     this.#status = {
       hasTried: true,
       lastSyncError: syncError,
       consecutiveSyncErrors: syncError === null ? 0 : this.#status.consecutiveSyncErrors + 1,
     };
+    signal.throwIfAborted();
     if (this.#now() >= this.#telemetryAt) {
-      const error = await this.#attempt("Reading the directory", () => this.#indexer.collectTelemetry());
+      const error = await this.#attempt("Reading the directory", () => this.#indexer.collectTelemetry(signal));
       this.#telemetryAt = this.#now() + (error === null ? TELEMETRY_INTERVAL_SEC : RETRY_SEC);
+      signal.throwIfAborted();
     }
     for (const epoch of this.#dueEpochs()) {
-      const error = await this.#attempt(`Auditing ${epoch.id}`, () => this.evaluate(epoch));
+      const error = await this.#attempt(`Auditing ${epoch.id}`, () => this.evaluate(epoch, signal));
       if (error !== null) this.#retryAt.set(epoch.id, this.#now() + RETRY_SEC);
+      signal.throwIfAborted();
     }
   }
 
   /** Audits and scores one epoch from what is in the store, and finalizes it if nothing is in the way. */
-  async evaluate(epoch: Epoch): Promise<EpochRecord> {
-    return this.#evaluate(epoch, this.options.allowIncompleteFinalization ?? false);
+  async evaluate(epoch: Epoch, signal?: AbortSignal): Promise<EpochRecord> {
+    return this.#evaluate(epoch, this.options.allowIncompleteFinalization ?? false, signal);
   }
 
   /**
@@ -100,17 +129,21 @@ export class PointsEngine {
     throw new Error(`${epoch.id} cannot be finalized: ${record.finalization_blocked_reason}`);
   }
 
-  async #evaluate(epoch: Epoch, allowIncomplete: boolean): Promise<EpochRecord> {
+  async #evaluate(epoch: Epoch, allowIncomplete: boolean, signal?: AbortSignal): Promise<EpochRecord> {
     const { store, transfers, audit: auditOptions } = this.options;
     const isOver = this.#isOver(epoch);
     // Before the transfers are read, so that Horizon had all of the epoch when they were.
     const blocked = isOver
-      ? (this.#missingInput(epoch, allowIncomplete) ?? (await this.#horizonProblem(epoch)))
+      ? (this.#missingInput(epoch, allowIncomplete) ?? (await this.#horizonProblem(epoch, signal)))
       : null;
     try {
       const events = store.events(epoch.id);
       const samples = store.qualitySamples(epoch.id);
-      const graph = await collectTransferGraph(transfers, epoch, events, auditOptions);
+      const graph = await within((s) => collectTransferGraph(transfers, epoch, events, auditOptions, s), {
+        ms: this.#roundTimeoutMs,
+        what: "Reading transfers from Horizon",
+        signal,
+      });
       const audit = auditEpoch({ epoch, events, graph, samples, options: auditOptions });
       const { sellers, buyers } = scoreEpoch({ events, audit: audit.report });
       const total = (scores: { points: number }[]) => scores.reduce((points, score) => points + score.points, 0);
@@ -158,10 +191,17 @@ export class PointsEngine {
     return telemetry && store.qualitySamples(epoch.id).length === 0 ? "no_quality_samples" : null;
   }
 
-  async #horizonProblem(epoch: Epoch): Promise<FinalizationBlockedReason | null> {
+  async #horizonProblem(
+    epoch: Epoch,
+    signal: AbortSignal | undefined,
+  ): Promise<FinalizationBlockedReason | null> {
     const { transfers, store } = this.options;
     try {
-      const health = await transfers.getNetworkHealth();
+      const health = await within((s) => transfers.getNetworkHealth(s), {
+        ms: this.#callTimeoutMs,
+        what: "Horizon",
+        signal,
+      });
       if (health.networkPassphrase !== store.networkPassphrase) return "horizon_wrong_network";
       return health.latestLedgerClosedAtUnix < epoch.endUnix ? "horizon_behind" : null;
     } catch (err) {

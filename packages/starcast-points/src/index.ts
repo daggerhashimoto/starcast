@@ -1,5 +1,6 @@
 export * from "./audit.js";
 export * from "./cors.js";
+export * from "./deadline.js";
 export * from "./engine.js";
 export * from "./epochs.js";
 export * from "./indexer.js";
@@ -10,3 +11,4 @@ export * from "./server.js";
 export * from "./store.js";
 export * from "./transfers.js";
 export * from "./types.js";
+export * from "./watchdog.js";

@@ -1,6 +1,7 @@
 /** Copies settled channels from the chain, and seller quality from the directory, into the store. */
 
 import { StrKey, rpc, scValToNative, xdr } from "@stellar/stellar-sdk";
+import { DEFAULT_CALL_TIMEOUT_MS, within } from "./deadline.js";
 import { epochAt } from "./epochs.js";
 import {
   HttpStatusError,
@@ -52,8 +53,8 @@ export interface EventPage {
 /** The settlements of one channels contract. */
 export interface EventSource {
   readonly contractId: string;
-  /** `cursor` is null on the very first call. */
-  fetchEvents(cursor: string | null): Promise<EventPage>;
+  /** `cursor` is null on the very first call. Nobody waits any more once `signal` is aborted. */
+  fetchEvents(cursor: string | null, signal?: AbortSignal): Promise<EventPage>;
 }
 
 export interface MemoryEventSourceOptions {
@@ -95,10 +96,13 @@ export interface SorobanEventSourceOptions {
   channelsContractId: string;
   /** The ledger in which the contract was deployed, if known. Nothing can have settled before it. */
   startLedger?: number;
+  /** For each request. */
   timeoutMs?: number;
   pageSize?: number;
 }
 
+/** How much later than ours the timeout of the SDK is. It closes the connection of a request given up on. */
+const SDK_TIMEOUT_SLACK_MS = 1_000;
 const SETTLED_TOPIC = xdr.ScVal.scvSymbol("channel_settled").toXDR("base64");
 
 /** An event cursor starts with a 64-bit position whose upper half is the ledger. */
@@ -116,6 +120,7 @@ export class SorobanEventSource implements EventSource {
   readonly contractId: string;
   readonly #server: rpc.Server;
   readonly #filters: rpc.Api.EventFilter[];
+  readonly #timeoutMs: number;
 
   constructor(private readonly options: SorobanEventSourceOptions) {
     const rpcUrl = readServiceUrl(options.rpcUrl, "RPC URL");
@@ -126,34 +131,46 @@ export class SorobanEventSource implements EventSource {
     this.#filters = [
       { type: "contract", contractIds: [options.channelsContractId], topics: [[SETTLED_TOPIC]] },
     ];
+    this.#timeoutMs = options.timeoutMs ?? 15_000;
     this.#server = new rpc.Server(rpcUrl, {
       allowHttp: isLoopbackUrl(rpcUrl),
-      timeout: options.timeoutMs ?? 15_000,
+      timeout: this.#timeoutMs + SDK_TIMEOUT_SLACK_MS,
       headers: { "User-Agent": USER_AGENT },
     });
   }
 
-  async fetchEvents(cursor: string | null): Promise<EventPage> {
-    if (cursor === null) return this.#fetchFromOldest();
+  async fetchEvents(cursor: string | null, signal?: AbortSignal): Promise<EventPage> {
+    if (cursor === null) return this.#fetchFromOldest(signal);
     try {
-      return await this.#fetch({ cursor });
+      return await this.#fetch({ cursor }, signal);
     } catch (err) {
       // After a long stop the RPC no longer has the ledger that the cursor points to.
-      const { oldestLedger } = await this.#server.getHealth();
+      const { oldestLedger } = await this.#call("getHealth", () => this.#server.getHealth(), signal);
       if (ledgerOf(cursor) >= oldestLedger) throw err;
-      return this.#fetchFromOldest();
+      return this.#fetchFromOldest(signal);
     }
   }
 
-  async #fetchFromOldest(): Promise<EventPage> {
-    const { oldestLedger } = await this.#server.getHealth();
-    const deployed = this.options.startLedger ?? 0;
-    return this.#fetch({ startLedger: Math.max(oldestLedger, deployed) }, deployed >= oldestLedger);
+  /** The SDK takes no signal, so a request given up on goes on until the timeout of the SDK. */
+  #call<T>(method: string, request: () => Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+    return within(request, { ms: this.#timeoutMs, what: `Soroban RPC ${method}`, signal });
   }
 
-  async #fetch(from: { cursor: string } | { startLedger: number }, isComplete = false): Promise<EventPage> {
+  async #fetchFromOldest(signal: AbortSignal | undefined): Promise<EventPage> {
+    const { oldestLedger } = await this.#call("getHealth", () => this.#server.getHealth(), signal);
+    const deployed = this.options.startLedger ?? 0;
+    const startLedger = Math.max(oldestLedger, deployed);
+    return this.#fetch({ startLedger }, signal, deployed >= oldestLedger);
+  }
+
+  async #fetch(
+    from: { cursor: string } | { startLedger: number },
+    signal: AbortSignal | undefined,
+    isComplete = false,
+  ): Promise<EventPage> {
     const limit = this.options.pageSize ?? 1_000;
-    const reply = await this.#server.getEvents({ filters: this.#filters, limit, ...from });
+    const ask = () => this.#server.getEvents({ filters: this.#filters, limit, ...from });
+    const reply = await this.#call("getEvents", ask, signal);
     const caughtUp = reply.events.length < limit && ledgerOf(reply.cursor) >= reply.latestLedger;
     const closeTime = (value: unknown, label: string) => readInteger(Number(value), label, 1);
     return {
@@ -208,7 +225,7 @@ export type MeasuredSellers = (unix: number) => ReadonlySet<string>;
 
 export interface DirectoryTelemetrySource {
   /** The latest measurement of every offering, failing ones included. */
-  fetchSamples(measured?: MeasuredSellers): Promise<SellerQualitySample[]>;
+  fetchSamples(measured?: MeasuredSellers, signal?: AbortSignal): Promise<SellerQualitySample[]>;
 }
 
 export class MemoryTelemetrySource implements DirectoryTelemetrySource {
@@ -245,20 +262,26 @@ export class HttpDirectoryTelemetrySource implements DirectoryTelemetrySource {
     this.#url = readServiceUrl(directoryUrl, "directory URL");
   }
 
-  async fetchSamples(measured: MeasuredSellers = () => new Set()): Promise<SellerQualitySample[]> {
+  async fetchSamples(
+    measured: MeasuredSellers = () => new Set(),
+    signal?: AbortSignal,
+  ): Promise<SellerQualitySample[]> {
     let reply: unknown;
     try {
-      reply = await fetchJson(`${this.#url}/v1/telemetry/quality`, this.timeoutMs);
+      reply = await fetchJson(`${this.#url}/v1/telemetry/quality`, this.timeoutMs, signal);
     } catch (err) {
-      if (err instanceof HttpStatusError && err.status === 404) return this.#fetchListed(measured);
+      if (err instanceof HttpStatusError && err.status === 404) return this.#fetchListed(measured, signal);
       throw err;
     }
     return readArray(readRecord(reply, "telemetry reply").offerings, "offerings").flatMap(readTelemetry);
   }
 
-  async #fetchListed(measured: MeasuredSellers): Promise<SellerQualitySample[]> {
+  async #fetchListed(
+    measured: MeasuredSellers,
+    signal: AbortSignal | undefined,
+  ): Promise<SellerQualitySample[]> {
     const url = `${this.#url}/v1/offerings?limit=${OFFERINGS_LIMIT}`;
-    const reply = readRecord(await fetchJson(url, this.timeoutMs), "offerings reply");
+    const reply = readRecord(await fetchJson(url, this.timeoutMs, signal), "offerings reply");
     const candidates = readArray(reply.offerings, "offerings").map((value) => readRecord(value, "candidate"));
     const samples = candidates.flatMap(readCandidate);
     // An empty list says more about the directory than about its sellers, and a full one is cut off.
@@ -356,20 +379,22 @@ export class Indexer {
     private readonly store: PointsStore,
     events: EventSource | readonly EventSource[],
     private readonly telemetry: DirectoryTelemetrySource | null = null,
+    /** For each call to a source, which may be several requests. */
+    private readonly callTimeoutMs = DEFAULT_CALL_TIMEOUT_MS,
   ) {
     this.#sources = [events].flat();
     store.useContracts(this.#sources.map((source) => source.contractId));
   }
 
   /** Reads events until there are no newer ones. Returns how many were new. */
-  async syncEvents(): Promise<number> {
-    if (this.store.hasLegacyCursor) return this.#replaceLegacyCursor();
+  async syncEvents(signal?: AbortSignal): Promise<number> {
+    if (this.store.hasLegacyCursor) return this.#replaceLegacyCursor(signal);
     let added = 0;
     const errors: unknown[] = [];
     for (const source of this.#sources) {
       const { contractId } = source;
       try {
-        for await (const page of readPages(source, this.store.contractCursor(contractId).cursor)) {
+        for await (const page of this.#readPages(source, this.store.contractCursor(contractId).cursor, signal)) {
           added += this.store.commitPage(contractId, page);
         }
       } catch (err) {
@@ -381,19 +406,25 @@ export class Indexer {
     return added;
   }
 
-  async collectTelemetry(): Promise<void> {
-    if (!this.telemetry) return;
+  async collectTelemetry(signal?: AbortSignal): Promise<void> {
+    const { telemetry } = this;
+    if (!telemetry) return;
     const measured: MeasuredSellers = (unix) =>
       new Set(this.store.qualitySamples(epochAt(unix).id).map((sample) => sample.seller));
-    this.store.addQualitySamples(await this.telemetry.fetchSamples(measured));
+    const samples = await within((s) => telemetry.fetchSamples(measured, s), {
+      ms: this.callTimeoutMs,
+      what: "The directory",
+      signal,
+    });
+    this.store.addQualitySamples(samples);
   }
 
   /** Nothing is stored before everything has been read, so a crash just leads to another try. */
-  async #replaceLegacyCursor(): Promise<number> {
+  async #replaceLegacyCursor(signal: AbortSignal | undefined): Promise<number> {
     const scans = new Map<string, EventPage>();
     for (const source of this.#sources) {
       const pages: EventPage[] = [];
-      for await (const page of readPages(source, null)) pages.push(page);
+      for await (const page of this.#readPages(source, null, signal)) pages.push(page);
       const last = pages.at(-1)!;
       if (!last.caughtUp) throw new Error(`The RPC has no end of events of ${source.contractId}`);
       scans.set(source.contractId, {
@@ -404,14 +435,23 @@ export class Indexer {
     }
     return this.store.adoptLegacy(scans);
   }
-}
 
-async function* readPages(source: EventSource, from: string | null): AsyncGenerator<EventPage> {
-  let cursor = from;
-  for (let pages = 0; pages < MAX_PAGES_PER_SYNC; pages++) {
-    const page = await source.fetchEvents(cursor);
-    yield page;
-    if (page.caughtUp) return;
-    cursor = page.cursor;
+  /** A page that comes after its deadline is dropped, so nobody writes it behind a later round's back. */
+  async *#readPages(
+    source: EventSource,
+    from: string | null,
+    signal: AbortSignal | undefined,
+  ): AsyncGenerator<EventPage> {
+    let cursor = from;
+    for (let pages = 0; pages < MAX_PAGES_PER_SYNC; pages++) {
+      const page = await within((s) => source.fetchEvents(cursor, s), {
+        ms: this.callTimeoutMs,
+        what: "Soroban RPC",
+        signal,
+      });
+      yield page;
+      if (page.caughtUp) return;
+      cursor = page.cursor;
+    }
   }
 }

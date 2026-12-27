@@ -7,6 +7,7 @@
 
 import { createHash } from "node:crypto";
 import { StrKey } from "@stellar/stellar-sdk";
+import { DEFAULT_CALL_TIMEOUT_MS, within } from "./deadline.js";
 
 export const USER_AGENT = "starcast-points/1.0";
 export const MAX_U64 = (1n << 64n) - 1n;
@@ -164,20 +165,29 @@ export class HttpStatusError extends Error {
   }
 }
 
-export async function fetchJson(url: string, timeoutMs: number): Promise<unknown> {
-  const response = await fetch(url, {
-    headers: { accept: "application/json", "user-agent": USER_AGENT },
-    redirect: "error",
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  if (!response.ok) {
-    await response.body?.cancel();
-    const retryAfter = response.headers.get("retry-after");
-    throw new HttpStatusError(
-      response.status,
-      retryAfter && /^\d+$/.test(retryAfter) ? Number(retryAfter) : null,
-      new URL(url).host,
-    );
-  }
-  return response.json();
+/** The deadline covers the whole reply, and not only its first byte. */
+export async function fetchJson(
+  url: string,
+  timeoutMs = DEFAULT_CALL_TIMEOUT_MS,
+  outer?: AbortSignal,
+): Promise<unknown> {
+  const { host } = new URL(url);
+  const request = async (signal: AbortSignal): Promise<unknown> => {
+    const response = await fetch(url, {
+      headers: { accept: "application/json", "user-agent": USER_AGENT },
+      redirect: "error",
+      signal,
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      const retryAfter = response.headers.get("retry-after");
+      throw new HttpStatusError(
+        response.status,
+        retryAfter && /^\d+$/.test(retryAfter) ? Number(retryAfter) : null,
+        host,
+      );
+    }
+    return response.json();
+  };
+  return within(request, { ms: timeoutMs, what: `Request to ${host}`, signal: outer });
 }

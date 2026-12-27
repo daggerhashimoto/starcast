@@ -104,6 +104,7 @@ export async function collectTransferGraph(
   epoch: Epoch,
   events: readonly SettledChannelEvent[],
   options: AuditOptions,
+  signal?: AbortSignal,
 ): Promise<TransferGraph> {
   const exempt = exemptAddresses(options);
   const sellers = new Set(events.map((event) => event.seller));
@@ -117,6 +118,7 @@ export async function collectTransferGraph(
       epoch.startUnix,
       epoch.endUnix,
       mustExist,
+      signal,
     );
 
   const near = await read(participants);

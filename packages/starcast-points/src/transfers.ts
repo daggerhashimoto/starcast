@@ -1,5 +1,6 @@
 /** Where the audit learns which wallets sent USDC to each other. */
 
+import { setTimeout as sleep } from "node:timers/promises";
 import { Networks } from "@stellar/stellar-sdk";
 import {
   HttpStatusError,
@@ -34,16 +35,18 @@ export interface TransferGraphSource {
    * out, because a missing transfer looks like an honest pair.
    *
    * Throws if it has never heard of an address in `mustExist`: then it is not the right source.
+   * Nobody waits for the reply any more once `signal` is aborted.
    */
   getRecentUsdcTransfers(
     addresses: readonly string[],
     startUnix: number,
     endUnix: number,
     mustExist?: ReadonlySet<string>,
+    signal?: AbortSignal,
   ): Promise<TransferGraph>;
 
   /** Which network it is on, and how far it has got. */
-  getNetworkHealth(): Promise<NetworkHealth>;
+  getNetworkHealth(signal?: AbortSignal): Promise<NetworkHealth>;
 }
 
 export class MemoryTransferGraphSource implements TransferGraphSource {
@@ -94,8 +97,6 @@ export interface HorizonOptions {
 const PAGE_SIZE = 200;
 const MAX_RETRY_DELAY_MS = 30_000;
 
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-
 /**
  * Reads `/accounts/:id/payments`, which lists classic payments and transfers made by contracts.
  *
@@ -122,6 +123,7 @@ export class HorizonTransferGraphSource implements TransferGraphSource {
     startUnix: number,
     endUnix: number,
     mustExist: ReadonlySet<string> = new Set(),
+    signal?: AbortSignal,
   ): Promise<TransferGraph> {
     const accounts = addresses.filter((address) => address.startsWith("G"));
     const transfers: UsdcTransfer[] = [];
@@ -131,7 +133,7 @@ export class HorizonTransferGraphSource implements TransferGraphSource {
       while (next < accounts.length) {
         const account = accounts[next++]!;
         try {
-          const own = await this.#readAccount(account, startUnix, endUnix, mustExist.has(account));
+          const own = await this.#readAccount(account, startUnix, endUnix, mustExist.has(account), signal);
           if (own === "too_busy") tooBusy.push(account);
           else for (const transfer of own) transfers.push(transfer);
         } catch (err) {
@@ -145,8 +147,8 @@ export class HorizonTransferGraphSource implements TransferGraphSource {
     return { transfers, unreadable: addresses.filter((address) => !address.startsWith("G")), tooBusy };
   }
 
-  async getNetworkHealth(): Promise<NetworkHealth> {
-    const root = readRecord(await this.#fetch(`${this.#options.horizonUrl}/`), "Horizon root");
+  async getNetworkHealth(signal?: AbortSignal): Promise<NetworkHealth> {
+    const root = readRecord(await this.#fetch(`${this.#options.horizonUrl}/`, signal), "Horizon root");
     return {
       networkPassphrase: readString(root.network_passphrase, "network_passphrase"),
       latestLedgerClosedAtUnix: readTime(
@@ -162,6 +164,7 @@ export class HorizonTransferGraphSource implements TransferGraphSource {
     startUnix: number,
     endUnix: number,
     mustExist: boolean,
+    signal: AbortSignal | undefined,
   ): Promise<UsdcTransfer[] | "too_busy"> {
     const { horizonUrl, maxPagesPerAccount } = this.#options;
     const found: UsdcTransfer[] = [];
@@ -170,7 +173,7 @@ export class HorizonTransferGraphSource implements TransferGraphSource {
       const query = `order=desc&limit=${PAGE_SIZE}${cursor && `&cursor=${encodeURIComponent(cursor)}`}`;
       let body: unknown;
       try {
-        body = await this.#fetch(`${horizonUrl}/accounts/${account}/payments?${query}`);
+        body = await this.#fetch(`${horizonUrl}/accounts/${account}/payments?${query}`, signal);
       } catch (err) {
         const isUnknown = page === 0 && err instanceof HttpStatusError && err.status === 404;
         if (!isUnknown) throw err;
@@ -191,18 +194,18 @@ export class HorizonTransferGraphSource implements TransferGraphSource {
     return "too_busy";
   }
 
-  async #fetch(url: string): Promise<unknown> {
+  async #fetch(url: string, signal: AbortSignal | undefined): Promise<unknown> {
     const { attempts, retryDelayMs, timeoutMs } = this.#options;
     for (let attempt = 1; ; attempt++) {
       try {
-        return await fetchJson(url, timeoutMs);
+        return await fetchJson(url, timeoutMs, signal);
       } catch (err) {
         const status = err instanceof HttpStatusError ? err.status : null;
         const worthRetrying = status === null || status === 429 || status >= 500;
         if (!worthRetrying || attempt >= attempts) throw err;
         const asked = err instanceof HttpStatusError ? err.retryAfterSec : null;
         const delay = asked === null ? retryDelayMs * 2 ** (attempt - 1) : asked * 1_000;
-        await sleep(Math.min(delay, MAX_RETRY_DELAY_MS));
+        await sleep(Math.min(delay, MAX_RETRY_DELAY_MS), undefined, { signal });
       }
     }
   }

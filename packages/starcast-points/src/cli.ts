@@ -8,6 +8,7 @@ import { parseArgs } from "node:util";
 import { Networks } from "@stellar/stellar-sdk";
 import { DEFAULT_MIN_LINK_SHARE_BPS, DEFAULT_MIN_LINK_STROOPS } from "./audit.js";
 import { readCorsOrigins } from "./cors.js";
+import { DEFAULT_ROUND_TIMEOUT_MS } from "./deadline.js";
 import { PointsEngine } from "./engine.js";
 import { HttpDirectoryTelemetrySource, SorobanEventSource } from "./indexer.js";
 import { ValidationError, readAddress, readInteger, readString } from "./json.js";
@@ -15,6 +16,7 @@ import { redactSecrets } from "./safe_text.js";
 import { DEFAULT_MAX_STALE_SEC, DEFAULT_PORT, PointsServer } from "./server.js";
 import { PointsStore } from "./store.js";
 import { HorizonTransferGraphSource } from "./transfers.js";
+import { StallWatchdog, stallLimitSec } from "./watchdog.js";
 
 const TESTNET = {
   rpcUrl: "https://soroban-testnet.stellar.org",
@@ -46,8 +48,13 @@ const USAGE = `Usage: starcast-points --channels-contract <C...> --deposits-cont
                                 https://app.example.com. Separated by commas, or repeated. Can also be
                                 set as STARCAST_CORS_ORIGINS
   --poll-interval-sec <number>  Pause between two looks at the chain (15)
-  --max-stale-sec <number>      Age of the index at which /v1/health stops being ok (${DEFAULT_MAX_STALE_SEC}, or
-                                three polls if that is longer)
+  --max-stale-sec <number>      Age of the index at which /v1/health stops being ok and /v1/ready
+                                answers with 503 (${DEFAULT_MAX_STALE_SEC}, or three polls if that is longer)
+  --round-timeout-sec <number>  Longest a look at the chain, the directory and Horizon may take before
+                                it is given up on (${DEFAULT_ROUND_TIMEOUT_MS / 1_000}). An audit has to fit into it
+  --stall-exit-sec <number>     Exit with an error when no round has ended for this long, so that a
+                                supervisor starts the service again (twice --max-stale-sec, at least 300,
+                                and never less than a poll and two rounds). Must be longer than both
   --audit-interval-sec <number> Pause between two audits of the running epoch (900)
   --min-link-stroops <number>   The least USDC between two wallets that counts as a link
                                 (${DEFAULT_MIN_LINK_STROOPS}, which is $1)
@@ -103,6 +110,8 @@ async function main(): Promise<void> {
       "poll-interval-sec": { type: "string", default: "15" },
       "audit-interval-sec": { type: "string", default: "900" },
       "max-stale-sec": { type: "string" },
+      "round-timeout-sec": { type: "string", default: String(DEFAULT_ROUND_TIMEOUT_MS / 1_000) },
+      "stall-exit-sec": { type: "string" },
       "min-link-stroops": { type: "string", default: String(DEFAULT_MIN_LINK_STROOPS) },
       "min-link-share-bps": { type: "string", default: String(DEFAULT_MIN_LINK_SHARE_BPS) },
       "horizon-max-pages": { type: "string", default: "200" },
@@ -123,6 +132,11 @@ async function main(): Promise<void> {
     values["max-stale-sec"] === undefined
       ? Math.max(DEFAULT_MAX_STALE_SEC, 3 * pollSec)
       : readNumber(values["max-stale-sec"], "--max-stale-sec", 1);
+  const roundTimeoutSec = readNumber(values["round-timeout-sec"], "--round-timeout-sec", 1, 86_400);
+  const limitSec =
+    values["stall-exit-sec"] === undefined
+      ? stallLimitSec({ maxStaleSec, pollSec, roundTimeoutSec })
+      : readNumber(values["stall-exit-sec"], "--stall-exit-sec", 1);
   const networkPassphrase = readString(values["network-passphrase"], "--network-passphrase");
   // The issuer of Testnet's USDC on another network would just look as if nobody ever paid anybody.
   const onNetwork = (name: "rpc-url" | "horizon-url" | "usdc-asset", testnet: string): string => {
@@ -165,6 +179,7 @@ async function main(): Promise<void> {
     audit,
     allowIncompleteFinalization: values["allow-incomplete-finalization"],
     auditIntervalSec: readNumber(values["audit-interval-sec"], "--audit-interval-sec", 1),
+    roundTimeoutMs: roundTimeoutSec * 1_000,
     log,
     ...(values["directory-url"]
       ? { telemetry: new HttpDirectoryTelemetrySource(values["directory-url"]) }
@@ -177,20 +192,24 @@ async function main(): Promise<void> {
   }
   if (!values["directory-url"]) log("No --directory-url: the quality of sellers does not count");
 
+  const watchdog = new StallWatchdog({ limitSec, log });
   let timer: NodeJS.Timeout | undefined;
   let stopped = false;
   for (const signal of ["SIGINT", "SIGTERM"] as const) {
     process.once(signal, () => {
       stopped = true;
       clearTimeout(timer);
+      watchdog.stop();
       // A round may be waiting for the network. Every write is atomic, so it can be cut off.
       void server.close().then(() => process.exit(0));
     });
   }
   const run = async () => {
     await engine.tick();
+    watchdog.roundDone();
     if (!stopped) timer = setTimeout(() => void run().catch(fail), pollSec * 1_000);
   };
+  watchdog.start();
   await run();
 }
 

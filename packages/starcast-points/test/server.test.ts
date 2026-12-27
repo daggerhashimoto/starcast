@@ -107,6 +107,32 @@ test("the service says when its index is old", async (t) => {
   assert.deepEqual(await health(), [false, true, shown]);
 });
 
+test("GET /v1/ready answers 503 while the index is stale, and GET /v1/health always 200", async (t) => {
+  const clock = { now: NEXT_WEEK };
+  const sync: SyncStatus = { hasTried: true, lastSyncError: null, consecutiveSyncErrors: 0, failedAudits: [] };
+  const origin = "https://app.example.com";
+  const { get } = await startServer(t, {
+    ...{ now: () => clock.now, status: () => sync, maxStaleSec: 300, corsOrigins: [origin] },
+  });
+  const both = async () => {
+    const [ready, health] = [await get("/v1/ready", { headers: { origin } }), await get("/v1/health")];
+    assert.equal(health.status, 200);
+    assert.deepEqual(ready.body, health.body);
+    assert.equal(ready.headers.get("access-control-allow-origin"), origin);
+    assert.match(ready.headers.get("content-type")!, /json/);
+    return [ready.status, ready.body.stale];
+  };
+  assert.deepEqual(await both(), [200, false]);
+  clock.now += 301;
+  assert.deepEqual(await both(), [503, true]);
+  clock.now = NEXT_WEEK;
+  sync.consecutiveSyncErrors = 3;
+  assert.deepEqual(await both(), [503, true]);
+  sync.consecutiveSyncErrors = 0;
+  assert.deepEqual(await both(), [200, false]);
+  assert.equal((await get("/v1/ready", { method: "POST" })).status, 405);
+});
+
 test("a service that has just started gets time to catch up, but not forever", async (t) => {
   const clock = { now: NEXT_WEEK + 86_400 };
   const sync: SyncStatus = { hasTried: false, lastSyncError: null, consecutiveSyncErrors: 0, failedAudits: [] };
@@ -346,6 +372,33 @@ test("starcast-points indexes, audits and serves, and stops on SIGTERM", async (
   child.kill("SIGTERM");
   assert.deepEqual(await once(child, "exit"), [0, null]);
   assert.doesNotMatch(output.text, /failed/);
+});
+
+test("starcast-points exits with an error when its rounds stop", async (t) => {
+  const url = await serve(t, () => null);
+  const { child, output } = runCli(t, [
+    ...["--channels-contract", CHANNELS, "--deposits-contract", DEPOSITS, "--port", "0", "--data-dir", tempDir(t)],
+    ...["--rpc-url", url, "--horizon-url", url, "--stall-exit-sec", "1"],
+  ]);
+  assert.deepEqual(await once(child, "exit"), [1, null]);
+  assert.match(output.text, /FATAL: no round has ended for 1 s/);
+});
+
+test("starcast-points gives up on a round and starts another", async (t) => {
+  let calls = 0;
+  const url = await serve(t, () => {
+    calls += 1;
+    return null;
+  });
+  const { child, output } = runCli(t, [
+    ...["--channels-contract", CHANNELS, "--deposits-contract", DEPOSITS, "--port", "0", "--data-dir", tempDir(t)],
+    ...["--rpc-url", url, "--horizon-url", url, "--round-timeout-sec", "1", "--poll-interval-sec", "1"],
+  ]);
+  while (calls < 2) await new Promise((resolve) => setTimeout(resolve, 50));
+  child.kill("SIGTERM");
+  assert.deepEqual(await once(child, "exit"), [0, null]);
+  assert.match(output.text, /The round: timeout after 1 s/);
+  assert.doesNotMatch(output.text, /FATAL/);
 });
 
 test("starcast-points does not start on the data of another network or contract", async (t) => {
