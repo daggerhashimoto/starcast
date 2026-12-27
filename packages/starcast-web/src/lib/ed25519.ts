@@ -30,8 +30,15 @@ function isSmallOrder(point: Uint8Array): boolean {
   return SMALL_ORDER_POINTS.has(bytesToHex(unsigned));
 }
 
+/** What signs requests, reserves and vouchers. The key behind it may be somewhere else. */
+export interface MessageSigner {
+  readonly publicKeyHex: string;
+  /** Covers exactly these bytes. The signature is lowercase hex. */
+  signHex(message: Uint8Array): Promise<string>;
+}
+
 /** Holds a private key that cannot be read back out of it. */
-export class Ed25519Signer {
+export class Ed25519Signer implements MessageSigner {
   readonly #key: CryptoKey;
   readonly publicKeyHex: string;
   /** The same key as a Stellar account (`G...`). */

@@ -4,7 +4,7 @@
  */
 
 import { MAX_I128, MAX_U64, canonicalHashHex, canonicalJson, concat, hmacSha256Hex, sha256, sha256Hex, hexToBytes } from "./bytes.js";
-import { type Ed25519Signer, verifyEd25519 } from "./ed25519.js";
+import { type MessageSigner, verifyEd25519 } from "./ed25519.js";
 import { type PricingNusd, type Usage, readPricing, readUsage } from "./metering.js";
 import {
   type JsonRecord,
@@ -217,7 +217,7 @@ async function requestAuthBytes(auth: RequestAuth): Promise<Uint8Array> {
   return concat(REQUEST_AUTH_TAG, await sha256(canonicalJson(unsigned)));
 }
 
-export async function signRequestAuth(signer: Ed25519Signer, auth: RequestAuth): Promise<SignedRequestAuth> {
+export async function signRequestAuth(signer: MessageSigner, auth: RequestAuth): Promise<SignedRequestAuth> {
   return { ...auth, sig: await signer.signHex(await requestAuthBytes(auth)) };
 }
 
@@ -286,7 +286,7 @@ async function receiptSigningBytes(receipt: ResponseReceipt): Promise<Uint8Array
   return concat(RECEIPT_TAG, hexToBytes(await receiptHashHex(receipt), 32, "receipt_hash"));
 }
 
-export async function signReceipt(signer: Ed25519Signer, receipt: ResponseReceipt): Promise<SignedReceipt> {
+export async function signReceipt(signer: MessageSigner, receipt: ResponseReceipt): Promise<SignedReceipt> {
   return { ...receipt, sig: await signer.signHex(await receiptSigningBytes(receipt)) };
 }
 

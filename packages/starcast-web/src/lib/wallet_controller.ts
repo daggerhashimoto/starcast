@@ -10,8 +10,8 @@ import { errorText } from "./validate.js";
 import {
   type ActiveWallet,
   type DemoProvisionStep,
-  type DemoWalletStore,
   WalletError,
+  type WalletStore,
   authorizeSession,
   connectFreighter,
   provisionDemoWallet,
@@ -42,7 +42,7 @@ export interface WalletSnapshot {
 
 export interface WalletControllerOptions {
   config: StarcastConfig;
-  store: DemoWalletStore;
+  store: WalletStore;
   ledger: StarcastLedger;
   directory: Pick<DirectoryClient, "requestTestnetUsdc">;
   storage?: KeyValueStorage;
