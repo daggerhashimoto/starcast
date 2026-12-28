@@ -1,17 +1,19 @@
-.connect-page { --page-width: 760px; }
+.connect-page { --page-width: 1024px; --page-art: url("/starcast/link.png"); }
 .connect-page .page-title { margin-block: 28px 32px; }
 /* Numbered steps, one after the other, as they are done. */
 .guide { display: grid; gap: 36px; counter-reset: step; }
 .guide > li { position: relative; counter-increment: step; min-width: 0; padding-left: 40px; }
-.guide > li::before { position: absolute; left: 0; top: 0; display: grid; place-items: center; width: 24px; height: 24px; color: var(--accent); font: var(--medium) var(--t2) var(--mono); content: counter(step); border: 1px solid var(--line-strong); border-radius: 50%; }
+.guide > li::before { position: absolute; left: 0; top: 0; display: grid; place-items: center; width: 24px; height: 24px; color: var(--accent); font: var(--medium) var(--t2) var(--sans); content: counter(step); background: var(--tint); border-radius: 50%; }
 .guide > li:not(:last-child)::after { content: ""; position: absolute; top: 32px; bottom: -28px; left: 12px; width: 1px; background: var(--line); }
 .guide h2 { font-size: 18px; line-height: 24px; letter-spacing: -.024em; }
 .guide h2 + p { margin: 2px 0 12px; }
-.command { container: command / inline-size; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 5px 6px 5px 14px; color: var(--code-ink); background: var(--code-bg); border: 1px solid var(--line); border-radius: var(--r1); }
+.command { container: command / inline-size; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: start; gap: 12px; padding: 5px 6px 5px 14px; color: var(--code-ink); background: var(--code-bg); border: 1px solid var(--line); border-radius: var(--r1); }
 .command + .command { margin-top: 8px; }
+.command > span, .command code { padding-block: 4px; font-size: var(--t2); line-height: 1.62; }
 .command > span { color: var(--accent); }
 .command:focus-within { border-color: var(--accent); }
-.command code { min-width: 0; padding-right: 22px; overflow-x: auto; font-size: var(--t2); line-height: 28px; white-space: nowrap; user-select: all; scrollbar-width: none; mask-image: linear-gradient(90deg, #000 calc(100% - 22px), transparent); }
+.command code { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; text-wrap: pretty; user-select: all; }
+.command code span { display: inline-block; max-width: 100%; color: var(--symbol); }
 .command .copy-btn { padding-inline: 8px; --facet: var(--accent); }
 /* The command needs the room more than the word does. A failed copy still says so. */
 @container command (max-width: 560px) {
@@ -31,7 +33,7 @@
 /* The tabs scroll sideways, which cuts off a ring outside them. */
 .tool-tabs button:focus-visible { outline-offset: -3px; }
 .tool-tabs button:is(:hover, [aria-pressed="true"]) { color: var(--text); }
-.tool-tabs button[aria-pressed="true"]::after { position: absolute; inset: auto 9px 0; height: 3px; content: ""; background: var(--shine); transform: skewX(-36deg); }
+.tool-tabs button[aria-pressed="true"]::after { position: absolute; inset: auto 9px 0; height: 2px; content: ""; background: var(--accent); border-radius: 1px; }
 .configurator-body { padding: 16px; }
 .configurator-body > p:first-child, .configurator-body > .between { margin-bottom: 10px; }
 .configurator-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 12px; color: var(--muted); font-size: var(--t2); }
@@ -75,7 +77,16 @@
   .connect-page .page-title { margin-block: 22px 24px; }
   .guide { gap: 30px; }
   .guide > li { padding-left: 0; }
-  .guide > li::before, .guide > li:not(:last-child)::after { display: none; }
+  .guide > li:not(:last-child)::after { display: none; }
+  .guide h2 { padding-left: 32px; }
+  .guide h2 + p { margin-top: 7px; }
+  .command { gap: 9px; padding-left: 12px; }
+  .command code, .command > span { padding-block: 8px; }
+  .tool-tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); padding: 6px; }
+  .tool-tabs button { padding: 7px 3px; font-size: var(--t2); white-space: normal; line-height: 1.25; border-radius: var(--r1); min-height: 40px; }
+  .tool-tabs button[aria-pressed="true"] { background: var(--tint); color: var(--accent); }
+  .tool-tabs button[aria-pressed="true"]::after { display: none; }
+  .connect-page .page-title h1 { font-size: clamp(26px, 7.8vw, 32px); }
   .configurator-title .select-shell { width: 100%; }
   .configurator-body > .between { flex-wrap: wrap; }
   .cursor-config .copy-value .mono { font-size: var(--t1); }
@@ -85,4 +96,8 @@
   .earnings .sliders, .seller-result { grid-template-columns: minmax(0, 1fr); }
   .revenue { gap: 10px 24px; }
   .revenue .lead { flex: 1 0 100%; }
+}
+@media (max-width: 345px) {
+  .connect-page .page-title h1 { padding-right: 62px; font-size: 25px; }
+  .connect-page .page-title::after { width: 58px; }
 }

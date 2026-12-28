@@ -25,7 +25,7 @@ export function RelayModels({ relay, models, selected, startChat }: {
         <h2 id="relay-title">Free on the relay</h2>
         <RelayBadge />
       </div>
-      <p>No wallet and no payment. Starcast’s relay reads each message to pass it on, so take a paid GPU for anything private.</p>
+      <p>Starcast’s relay can read your messages. Choose an encrypted seller for private chats.</p>
       <ul className="relay-rows" aria-label="Free relay models">
         {models.map(model => {
           const allowance = relay.allowance(model);

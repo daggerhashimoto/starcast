@@ -6,7 +6,7 @@ import { Popup } from "./Popup.js";
 import { Icon } from "./StarcastIcon.js";
 import { RelayAbilities } from "./RelayModels.js";
 import { daily, RELAY_LABEL, replyLimit } from "./relayWords.js";
-import { Refresh, Spinner, Toggle } from "./ui.js";
+import { Refresh, SearchField, Spinner, Toggle } from "./ui.js";
 
 export function matches(item: DirectoryOffering, search: string) {
   const { offering, sellerAddress, sellerPk } = item;
@@ -81,11 +81,7 @@ function ModelMenu({ chat, relay, directory, telemetry, close }: ModelPickerProp
   return (
     <>
       <div className="menu-tools">
-        <label className="input-shell">
-          <Icon name="search" size={16} />
-          <input type="search" value={query} placeholder="Search models or sellers" aria-label="Search models"
-            onChange={e => setQuery(e.target.value)} />
-        </label>
+        <SearchField label="Search models" placeholder="Search models or sellers" value={query} onChange={setQuery} />
         <div className="segmented" role="group" aria-label="Sort by">
           {(Object.keys(ranks) as Order[]).map(name => (
             <button type="button" key={name} aria-pressed={order === name} onClick={() => setOrder(name)}>{name}</button>

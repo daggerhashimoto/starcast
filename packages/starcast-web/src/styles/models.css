@@ -1,23 +1,12 @@
-.models-page .page-title { position: relative; padding-right: 240px; }
+.models-page { --page-art: url("/starcast/layers.png"); }
 .market-count { display: block; color: var(--text); }
-/* The black backing of the lens drops out against the page, just as it does for the chat ribbon. */
-.models-page .page-title::after {
-  position: absolute;
-  content: "";
-  pointer-events: none;
-  top: -44px;
-  right: 0;
-  width: 230px;
-  height: 175px;
-  background: url("/starcast/optic.png") right center / auto 245px no-repeat;
-  mix-blend-mode: var(--rim-blend);
-  filter: var(--rim-filter);
-  mask-image: linear-gradient(#000 62%, transparent);
-}
+.market-units { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-left: auto; color: var(--muted); font-size: var(--t2); }
+.market-sort { display: none; }
+.market-sort .descending { transform: rotate(180deg); }
 .filters { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 14px; }
 .filters .input-shell { flex: 0 1 280px; }
 .filter-pills { display: flex; flex-wrap: wrap; gap: 6px; }
-.filters > .icon-btn { margin-left: auto; }
+.filters:not(:has(.market-units)) > .icon-btn { margin-left: auto; }
 
 .market-table { width: 100%; border-collapse: collapse; }
 .market-table :is(th, td) { padding: 12px 10px; font-weight: 400; text-align: right; white-space: nowrap; border-bottom: 1px solid var(--line); }
@@ -30,9 +19,10 @@
 .market-table tbody th small { display: block; margin-top: 2px; }
 .market-table tbody tr { position: relative; }
 .market-table tbody tr:hover { background: var(--surface); }
-.market-table tbody tr[data-chosen="true"] { background: linear-gradient(100deg, var(--tint), var(--surface)); }
+.market-table tbody tr[data-chosen="true"] { background: linear-gradient(100deg, var(--tint), transparent); box-shadow: inset 2px 0 var(--accent); }
 .market-table tr[data-chosen="true"] .row-open { color: var(--accent); }
 .relay-rows li[data-chosen="true"] { background: linear-gradient(100deg, var(--warning-bg), var(--surface)); }
+.row-open svg { display: inline; vertical-align: middle; margin-left: 6px; }
 .row-open { font-size: 15px; font-weight: 560; letter-spacing: -.015em; text-align: left; overflow-wrap: anywhere; }
 .market-table tbody tr:hover .row-open { text-decoration: underline; text-underline-offset: .2em; }
 .row-open::after { position: absolute; inset: 0; content: ""; }
@@ -100,8 +90,11 @@
 .plot-mark:is(:hover, :focus-visible) .plot-label { background: var(--hover); }
 
 @media (max-width: 955px) {
-  .models-page .page-title { padding-right: 185px; }
-  .models-page .page-title::after { width: 180px; background-size: auto 190px; }
+  .market-units { order: 3; flex: 1 0 100%; }
+  .filters > .icon-btn { margin-left: auto; }
+  .market-sort { display: flex; align-items: center; gap: 3px; }
+  .market-sort .select-shell select { min-height: 36px; font-size: var(--t2); }
+  .market-sort .icon-btn { color: var(--text); }
   .market-table thead { display: none; }
   .market-table, .market-table tbody { display: block; border-top: 1px solid var(--line); }
   .market-table tbody { border: 0; }
@@ -114,26 +107,25 @@
   .estimator { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 790px) {
-  .models-page .page-title { padding-right: 0; }
-  .models-page .page-title::after { top: -26px; width: 114px; height: 73px; background-size: auto 116px; }
-  .models-page .page-title h1 { margin-bottom: 16px; }
+  .filters { margin-bottom: 8px; }
   .filters .input-shell { flex: 1; }
   .filters > .icon-btn { order: 1; }
   .filter-pills { order: 2; flex: 1 0 100%; gap: 4px; }
   .filter-pills .pill { padding-inline: 9px; }
 }
 @media (max-width: 610px) {
-  .market-table tbody tr { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px 8px; }
-  .market-table td[data-title] { white-space: normal; overflow-wrap: anywhere; }
+  .market-table tbody tr { grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px 4px; }
+  .market-table td[data-title] { white-space: normal; overflow-wrap: anywhere; font-size: var(--t2); }
   .market-table td[data-title="Speed"]::before { content: "Tok/s"; }
   .market-table td[data-title="Speed"] small { display: none; }
   .market-table .row-action .btn { padding-inline: 10px; }
   .market-table .row-privacy { grid-column: 1 / -1; }
-  .market-table td[data-title="Context"] { display: none; }
   .relay-rows li { grid-template-columns: minmax(0, 1fr) auto; padding-inline: 4px; }
   .relay-rows .badges { grid-area: 3 / 1 / 4 / -1; margin-top: 6px; }
   .more > :not(summary) { padding-inline: 14px; }
 }
 @media (max-width: 374px) {
-  .filter-pills .pill { padding-inline: 6px; font-size: var(--t1); }
+  .filter-pills .pill { padding-inline: 5px; font-size: var(--t1); }
+  .market-table tbody tr { padding-inline: 7px; }
+  .market-table td[data-title], .market-units { font-size: var(--t1); }
 }

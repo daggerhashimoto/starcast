@@ -8,7 +8,7 @@ import { amount, number, plural } from "./format.js";
 import { needsPlainText } from "./markdownGuard.js";
 import { PlainText } from "./PlainText.js";
 import { Sources } from "./Sources.js";
-import { Icon } from "./StarcastIcon.js";
+import { Icon, Star } from "./StarcastIcon.js";
 import { ThinkingBlock } from "./ThinkingBlock.js";
 import { CopyButton, Money, Notice, RelayBadge, Seal, Spinner } from "./ui.js";
 import { SearchActivity } from "./WebSearch.js";
@@ -31,10 +31,13 @@ export function Messages({ chat, openReceipts, openVault, draft }: MessagesProps
       {chat.messages.map((message, i) => (
         <li data-role={message.role} data-status={message.status} key={message.id}>
           {message.role === "user" ? (
-            <div className="user-turn">
-              {message.attachments && <ul className="file-chips" aria-label="Attached files"><FileChips files={message.attachments} /></ul>}
-              {message.text && <div className="user-text" dir="auto">{message.text}</div>}
-            </div>
+            <>
+              {message.text && <CopyButton value={message.text} label="message" />}
+              <div className="user-turn">
+                {message.attachments && <ul className="file-chips" aria-label="Attached files"><FileChips files={message.attachments} /></ul>}
+                {message.text && <div className="user-text" dir="auto">{message.text}</div>}
+              </div>
+            </>
           ) :
             <>
               <Answer message={message} />
@@ -58,11 +61,12 @@ export function Messages({ chat, openReceipts, openVault, draft }: MessagesProps
                   {message.text && <CopyButton value={message.text} label="reply" />}
                   {message.relay && <RelayPill message={message} openReceipts={openReceipts} />}
                   {message.receipt && (
-                    <button type="button" className="receipt-pill" onClick={() => openReceipts(message.id)} title="Open the signed receipt"
-                      aria-label={`Inspect receipt for ${amount(message.receipt.turnCostUsdc)} USDC`}>
+                    <button type="button" className="receipt-pill" onClick={() => openReceipts(message.id)} title="Open the signed receipt">
                       <Seal encrypted={message.encrypted} />
+                      <span className="sr-only">Inspect receipt for</span>
                       <span><Money value={amount(message.receipt.turnCostUsdc)} /> USDC</span>
                       <span>{plural(Object.values(message.receipt.usage).reduce((a, b) => a + b, 0), "token")}</span>
+                      <Icon name="down" size={12} className="receipt-arrow" />
                     </button>
                   )}
                 </div>
@@ -79,7 +83,8 @@ export function Messages({ chat, openReceipts, openVault, draft }: MessagesProps
 function RelayPill({ message: { id, relay, sources }, openReceipts }: { message: ChatMessage; openReceipts: (id: string) => void }) {
   if (!relay?.responseHash) return <RelayBadge />;
   return (
-    <button type="button" className="receipt-pill relay-pill" onClick={() => openReceipts(id)} aria-label="Inspect free reply">
+    <button type="button" className="receipt-pill relay-pill" onClick={() => openReceipts(id)}>
+      <span className="sr-only">Inspect free reply</span>
       <RelayBadge />
       <span>{plural(relay.tokens, "token")}</span>
       {relay.tokensPerSec !== null && <span className="relay-speed">{number(Math.round(relay.tokensPerSec))} tok/s</span>}
@@ -119,7 +124,8 @@ const Answer = memo(function Answer({ message }: { message: ChatMessage }) {
   return (
     <>
       <p className="answer-head">
-        <Icon name={message.relay ? "relay" : "model"} size={15} className={message.relay ? "warning" : "model-icon"} />
+        {message.relay ? <Icon name="relay" size={17} className="warning" /> :
+          message.encrypted ? <Star size={18} /> : <Icon name="exposed" size={17} className="warning" />}
         {message.model}
       </p>
       {omittedMessages > 0 && <p className="message-note">

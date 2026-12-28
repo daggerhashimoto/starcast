@@ -1,8 +1,8 @@
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import type { DemoProvisionStep, FreeRelayHook, RelayModel, WalletHook } from "../hooks/index.js";
 import { daily, firstFree } from "./relayWords.js";
 import { Icon } from "./StarcastIcon.js";
-import { Bar, CopyValue, Encryption, Notice, RelayBadge, Spinner } from "./ui.js";
+import { Bar, CopyValue, Notice, Spinner } from "./ui.js";
 
 /** What happens in each step, for somebody who has never used Stellar. */
 const steps = [
@@ -120,38 +120,54 @@ interface StartProps {
   relay: FreeRelayHook;
   /** Somebody tried to send before they chose. */
   asked: boolean;
+  encrypted: boolean;
+  canQueue: boolean;
+  edit: () => void;
   free: (model: RelayModel) => void;
   demo: () => void;
   freighter: () => void;
 }
 
-/** The two ways to start, side by side. Neither is chosen for anybody, and each says who can read the messages. */
-export function Start({ wallet, relay, asked, free, demo, freighter }: StartProps) {
+/** Each choice says who can read the messages. Nothing leaves until the user chooses. */
+export function Start({ wallet, relay, asked, encrypted, canQueue, edit, free, demo, freighter }: StartProps) {
   const model = firstFree(relay.models);
   const guest = model?.guest;
   const step = wallet.demoProvisionStep;
+  const sendAction = wallet.hasDemoWallet ? "Resume & send" : "Set up & send";
+  const choices = useRef<HTMLDivElement>(null);
+  // Bring the options into view above a phone keyboard. Enter alone must never select one.
+  useEffect(() => { if (asked) choices.current?.focus(); }, [asked]);
   // Until the relay has answered once, its place stays free, so that nothing moves when it does.
   const [hasAnswered, setHasAnswered] = useState(!relay.loading);
   useEffect(() => { if (!relay.loading) setHasAnswered(true); }, [relay.loading]);
   return (
     <Quickstart wallet={wallet}>
-      <div className="choices" role="group" aria-label="How to start" data-asked={asked}>
-        <button type="button" className="choice glass" onClick={demo}>
-          <strong>Private<Icon name="send" size={17} /></strong>
-          <span>{step === "error" ? "Try the wallet setup again." : wallet.hasDemoWallet ? "Resume the demo wallet of this browser." :
-            "Only the GPU that answers can read it. Sets up a demo wallet with test USDC."}</span>
-          <Encryption active />
+      <div className="choices" role="group" aria-label="How to start" data-asked={asked} ref={choices} tabIndex={-1}
+        onKeyDown={event => { if (asked && event.key === "Escape") edit(); }}>
+        <button type="button" className="choice" onClick={demo}>
+          <Icon name={encrypted ? "guard" : "exposed"} size={22} className={encrypted ? "choice-icon" : "choice-icon warning"} />
+          <span className="choice-name">
+            <strong>{encrypted ? "Private" : "Demo wallet"}</strong>
+            <span className={encrypted ? "positive" : "warning"}>{encrypted ? "End-to-end encrypted" : "Plaintext"}</span>
+          </span>
+          <span className="choice-detail">{step === "error" ? "Retry wallet setup." : wallet.hasDemoWallet ? "Resume the demo wallet in this browser." :
+            encrypted ? "Encrypted between you and the seller. Start with test USDC in a demo wallet." :
+            "This model doesn’t encrypt messages. Set up a wallet with test USDC."}</span>
+          <span className="choice-action">{asked && (canQueue ? sendAction : "Set up wallet")}<Icon name="send" size={18} /></span>
         </button>
         {guest && (
-          <button type="button" className="choice glass" onClick={() => free(model)}>
-            <strong>Free<Icon name="send" size={17} /></strong>
-            <span>{daily(guest)}, no wallet. Starcast’s relay can read them.</span>
-            <RelayBadge />
+          <button type="button" className="choice" onClick={() => free(model)}>
+            <Icon name="relay" size={22} className="choice-icon warning" />
+            <span className="choice-name"><strong>Free</strong><span className="warning">Not end-to-end encrypted</span></span>
+            <span className="choice-detail">{daily(guest)} without a wallet. Starcast’s relay can read your messages.</span>
+            <span className="choice-action">{asked && "Send"}<Icon name="send" size={18} /></span>
           </button>
         )}
         {!guest && !hasAnswered && <span className="choice choice-gap" aria-hidden="true" />}
       </div>
-      <p className="setup-hint">Have a Stellar wallet? <button type="button" className="text-link" onClick={freighter}>Connect Freighter</button></p>
+      <p className="setup-hint">{!asked && "Already have a wallet? "}<button type="button" className="text-link" onClick={freighter}>Connect Freighter</button>
+        {asked && <button type="button" className="text-link" onClick={edit}>Edit message</button>}
+      </p>
     </Quickstart>
   );
 }

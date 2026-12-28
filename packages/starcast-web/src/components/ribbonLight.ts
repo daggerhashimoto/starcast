@@ -176,65 +176,82 @@ export function ribbonLight(canvas: HTMLCanvasElement, plate: HTMLImageElement) 
   const pulses: Pulse[] = [];
   const pointer = { x: 0, y: 0, near: 0, target: 0 };
   const packed = new Float32Array(PULSES * 3);
-  let clock = 0,
-    nextIdle = 1.2;
+  const reduce = matchMedia("(prefers-reduced-motion: reduce)");
+  let visible = false, paused = false, frame = 0, last = 0, clock = 0, lastMove = 0;
 
-  function pulse(strength: number, idle = false) {
-    const last = pulses[pulses.length - 1];
+  function ready() {
+    return visible && !paused && !document.hidden && !reduce.matches && scene !== null &&
+      plate.complete && plate.naturalWidth > 0;
+  }
+
+  function stop() {
+    cancelAnimationFrame(frame);
+    frame = 0;
+    pulses.length = 0;
+    pointer.target = pointer.near = 0;
+    canvas.removeAttribute("data-lit");
+  }
+
+  // The plate and a CSS glint are the resting state. Only allocate a GPU surface on interaction.
+  function wake() {
+    if (frame) return;
+    last = performance.now() - 34;
+    frame = requestAnimationFrame(tick);
+  }
+  function pulse(strength: number) {
+    if (!ready()) return;
+    wake();
+    const lastPulse = pulses.at(-1);
     // Fast typing feeds the light that has just set off.
-    if (last && !idle && clock - last.born < 0.22) {
-      last.strength = Math.min(1.1, last.strength + strength * 0.4);
+    if (lastPulse && clock - lastPulse.born < 0.22) {
+      lastPulse.strength = Math.min(1.1, lastPulse.strength + strength * 0.4);
       return;
     }
     if (pulses.length === PULSES) pulses.shift();
-    pulses.push({
-      at: 1,
-      strength,
-      tail: idle ? 3.4 : 2.2 + strength * 2,
-      speed: idle ? 7.5 : 13 + strength * 7,
-      born: clock,
-    });
-    nextIdle = clock + 7;
+    pulses.push({ at: 1, strength, tail: 2.2 + strength * 2, speed: 13 + strength * 7, born: clock });
   }
   function lost(event: Event) {
     event.preventDefault();
+    stop();
     canvas.hidden = true;
     scene = null;
   }
   function follow(event: PointerEvent) {
-    if (event.pointerType === "touch") return;
-    const box = canvas.getBoundingClientRect();
+    if (event.pointerType === "touch" || !ready()) return;
+    const box = plate.getBoundingClientRect();
+    // Ignore the masked portion of the image, which extends across the text.
+    if (!box.width || !box.height || event.clientX < box.left + box.width * .45 ||
+        event.clientX > box.right || event.clientY < box.top || event.clientY > box.top + box.height * .75) return;
     pointer.x = ((event.clientX - box.left) / box.width) * PLATE[0];
     pointer.y = ((event.clientY - box.top) / box.height) * PLATE[1];
     pointer.target = 1;
+    lastMove = performance.now();
+    wake();
   }
-  const leave = () => (pointer.target = 0);
-  canvas.addEventListener("webglcontextlost", lost);
-  window.addEventListener("pointermove", follow, { passive: true });
-  document.documentElement.addEventListener("pointerleave", leave);
 
-  return {
-    pulse,
-    draw(seconds: number) {
+  function tick(now: number) {
+    if (!ready()) return stop();
+    if (now - last >= 1000 / 30 - 1) {
       if (scene === undefined) {
-        if (!plate.complete || !plate.naturalWidth) return;
         scene = build(canvas, plate);
         canvas.hidden = !scene;
       }
-      if (!scene) return;
+      if (!scene) return stop();
+      if (now - lastMove > 350) pointer.target = 0;
+      const seconds = Math.min(now - last, 100) / 1000;
+      last = now;
       const { gl } = scene;
       // The artwork has no more detail than this, whatever the screen's density.
       const scale = Math.min(devicePixelRatio || 1, 1.25);
       const width = Math.round(canvas.clientWidth * scale),
         height = Math.round(canvas.clientHeight * scale);
-      if (!width || !height) return;
+      if (!width || !height) return stop();
       if (canvas.width !== width || canvas.height !== height) {
         canvas.width = width;
         canvas.height = height;
         gl.viewport(0, 0, width, height);
       }
       clock += seconds;
-      if (clock > nextIdle) pulse(0.42, true);
       packed.fill(0);
       for (let i = pulses.length - 1; i >= 0; i--) {
         const p = pulses[i]!;
@@ -250,13 +267,36 @@ export function ribbonLight(canvas: HTMLCanvasElement, plate: HTMLImageElement) 
       gl.uniform3fv(scene.pulses, packed);
       gl.uniform3f(scene.pointer, pointer.x, pointer.y, pointer.near);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      if (pulses.length === 0 && !pointer.target && pointer.near < 0.01) return stop();
+      canvas.toggleAttribute("data-lit", true);
+    }
+    frame = requestAnimationFrame(tick);
+  }
+
+  const visibility = new IntersectionObserver(([entry]) => {
+    visible = entry!.isIntersecting;
+    if (!visible) stop();
+  });
+  visibility.observe(plate);
+  reduce.addEventListener("change", stop);
+  document.addEventListener("visibilitychange", stop);
+  canvas.addEventListener("webglcontextlost", lost);
+  window.addEventListener("pointermove", follow, { passive: true });
+  return {
+    pulse,
+    pause(value: boolean) {
+      paused = value;
+      if (value) stop();
     },
     destroy() {
+      stop();
+      visibility.disconnect();
+      reduce.removeEventListener("change", stop);
+      document.removeEventListener("visibilitychange", stop);
       canvas.removeEventListener("webglcontextlost", lost);
       if (scene) release(scene.gl);
       scene = null;
       window.removeEventListener("pointermove", follow);
-      document.documentElement.removeEventListener("pointerleave", leave);
     },
   };
 }

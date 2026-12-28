@@ -88,8 +88,9 @@ describe("the page", () => {
     forgive(/status of 503 .*\/v1\/offerings/);
   });
 
-  test("Connect & sell builds from GitHub and keeps long commands scrollable on desktop and mobile", async () => {
+  test("Connect & sell shows each full command and copies it on one line, including on phones", async () => {
     net.addSeller();
+    await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
     const page = await openPage();
     await page.getByRole("link", { name: "Connect & sell" }).click();
     const clone = "git clone https://github.com/kimbotai1337/starcast.git";
@@ -109,15 +110,16 @@ describe("the page", () => {
           const containers = [document.documentElement, ...document.querySelectorAll(".page-scroll, .command")];
           return {
             fits: containers.every(el => el.scrollWidth <= el.clientWidth),
-            scrolls: commands.some(el => el.scrollWidth > el.clientWidth),
-            singleLine: commands.every(el => {
-              const style = getComputedStyle(el);
-              return el.clientWidth > 0 && style.whiteSpace === "nowrap" && style.overflowX === "auto"
-                && el.scrollHeight <= Math.ceil(parseFloat(style.lineHeight));
-            }),
+            readable: commands.every(el => el.clientWidth > 0 && el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1),
+            wraps: commands.some(el => el.clientHeight > 2 * parseFloat(getComputedStyle(el).lineHeight)),
+            singleLine: commands.every(el => !el.textContent?.includes("\n")),
           };
         });
-        assert.deepEqual(layout, { fits: true, scrolls: true, singleLine: true });
+        assert.ok(layout.fits && layout.readable && layout.singleLine, JSON.stringify(layout));
+        if (viewport.width === 390) assert.ok(layout.wraps);
+        const command = page.locator(".command").first();
+        await button(command, "Copy command").click();
+        assert.equal(await page.evaluate(() => navigator.clipboard.readText()), await command.locator("code").textContent());
       }
     };
     await checkLayout();

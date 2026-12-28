@@ -75,7 +75,7 @@ export function AttachButton({ attach }: { attach: (files: readonly File[]) => v
         event.target.value = "";
       }} />
       <button type="button" className="tool-toggle" aria-label="Attach files" title="Attach text, code, CSV or PDF files"
-        onClick={() => input.current!.click()}><Icon name="attach" size={16} /></button>
+        onClick={() => input.current!.click()}><Icon name="attach" size={18} /></button>
     </>
   );
 }

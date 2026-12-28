@@ -72,7 +72,7 @@ describe("the free relay", () => {
     await assertNotCalledEncrypted(settings);
     await closeSettings(page);
 
-    await button(reply, "Inspect free reply").click();
+    await reply.getByRole("button", { name: /^Inspect free reply .*Relay \(not E2EE\)/ }).click();
     const drawer = receipts(page);
     await drawer.getByText(/^Not end-to-end encrypted\. Starcast’s relay reads/).waitFor();
     await drawer.getByText(/^Nothing was paid, so there is no signed receipt/).waitFor();
@@ -139,7 +139,11 @@ describe("the free relay", () => {
     await assertNotCalledEncrypted(section);
     await button(page, "Encrypted").click();
     await section.waitFor({ state: "detached" });
-    await button(page, "Encrypted").click();
+    await button(page, "Free").click();
+    assert.equal(await button(page, "Encrypted").getAttribute("aria-pressed"), "false");
+    await section.waitFor();
+    await button(page, "TEE").click();
+    assert.equal(await button(page, "Free").getAttribute("aria-pressed"), "false");
     await button(page, "Free").click();
     await section.waitFor();
     assert.equal(await page.getByRole("button", { name: /^Chat with/ }).count(), 0);
@@ -180,7 +184,17 @@ describe("the free relay", () => {
     await head.getByText(LABEL, { exact: true }).waitFor();
     assert.ok(await head.evaluate(element => element.scrollWidth <= element.clientWidth));
     await receiptsButton(page).click();
-    await receipts(page).waitFor();
+    const replies = receipts(page);
+    await replies.getByText("Reply 2 of 2").waitFor();
+    assert.ok(await button(replies, "Next reply").isDisabled());
+    await button(replies, "Previous reply").click();
+    await replies.getByText("Reply 1 of 2").waitFor();
+    await replies.getByText("Receipt SHA-256", { exact: true }).waitFor();
+    assert.ok(await button(replies, "Previous reply").isDisabled());
+    await button(replies, "Next reply").click();
+    await replies.getByText(/^Not end-to-end encrypted\. Starcast’s relay reads/).waitFor();
+    assert.equal(await replies.getByText("Receipt SHA-256", { exact: true }).count(), 0);
+    assert.ok(await replies.locator(".drawer-scroll").evaluate(el => el.scrollWidth <= el.clientWidth));
     await page.keyboard.press("Escape");
     await receipts(page).waitFor({ state: "detached" });
     await page.setViewportSize({ width: 390, height: 844 });
@@ -468,7 +482,7 @@ describe("files", () => {
     await page.locator(".threads button").first().click();
     assert.deepEqual(await sent.locator(".file-blank").allInnerTexts(), notes);
     const settings = await openSettings(page);
-    const [download] = await Promise.all([page.waitForEvent("download"), button(settings, "Export chats").click()]);
+    const [download] = await Promise.all([page.waitForEvent("download"), settings.getByRole("button", { name: /^Export chats .*unencrypted JSON/ }).click()]);
     const { chats } = JSON.parse(await readFile(await download.path(), "utf8")) as { chats: { messages: { attachments?: { blank_pages?: number[] }[] }[] }[] };
     assert.deepEqual(chats[0]!.messages[0]!.attachments!.map(file => file.blank_pages), [[2], undefined, [2, 4]]);
   });
@@ -585,7 +599,7 @@ describe("chat history", () => {
     assert.equal(await page.getByRole("dialog").count(), 0);
     await openSettings(page);
     await keeps(true).waitFor();
-    assert.ok(await button(page, "Export chats").isDisabled());
+    assert.ok(await page.getByRole("button", { name: /^Export chats .*unencrypted JSON/ }).isDisabled());
     await closeSettings(page);
     await startDemo(page);
     await say(page, "Paid words");
@@ -598,7 +612,7 @@ describe("chat history", () => {
     await page.locator(".threads").getByText("Free relay", { exact: true }).waitFor();
 
     await openSettings(page);
-    const [download] = await Promise.all([page.waitForEvent("download"), button(page, "Export chats").click()]);
+    const [download] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: /^Export chats .*unencrypted JSON/ }).click()]);
     assert.match(download.suggestedFilename(), /^starcast-chats-\d{4}-\d\d-\d\d\.json$/);
     const text = await readFile(await download.path(), "utf8");
     const file = JSON.parse(text) as { format: string; chats: { title: string; messages: { role: string; text: string; sent_as: string }[] }[] };

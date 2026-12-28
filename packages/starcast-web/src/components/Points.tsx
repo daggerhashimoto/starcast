@@ -2,16 +2,15 @@ import { useEffect, useRef, useState } from "react";
 import type { PointsEpoch, PointsHook } from "../hooks/index.js";
 import { AccountSummary, useAccount } from "./Account.js";
 import { duration, useNow } from "./clock.js";
-import { dateTime, number, percent, pretty, shorten } from "./format.js";
+import { dateTime, number, percent, shorten } from "./format.js";
 import { Icon } from "./StarcastIcon.js";
 import { CopyButton, CopyValue, Notice, Refresh, Spinner } from "./ui.js";
 
 /** Where the week stands. Epochs run from Monday to Sunday, UTC. */
-function EpochTimeline({ epoch }: { epoch: PointsEpoch }) {
-  const now = useNow(30_000) / 1000;
+function EpochTimeline({ epoch, now }: { epoch: PointsEpoch; now: number }) {
   const length = epoch.endUnix - epoch.startUnix;
   const elapsed = Math.min(1, Math.max(0, length > 0 ? (now - epoch.startUnix) / length : 1));
-  const remaining = epoch.status === "finalized" ? "Finalized" : elapsed >= 1 ? "Closed, waiting for the final audit" :
+  const remaining = epoch.status === "finalized" ? "Finalized" : elapsed >= 1 ? "Awaiting final audit" :
     elapsed <= 0 ? "Not started" : `${duration(epoch.endUnix - now)} remaining`;
   return (
     <div className="timeline">
@@ -54,6 +53,7 @@ const mechanics = [
 
 export function Points({ visible, points, address }: { visible: boolean; points: PointsHook; address: string | null }) {
   const { epochs, health, loading, role, leaderboard } = points;
+  const now = useNow(30_000, visible) / 1000;
   const [selection, setSelection] = useState<string | null>(null);
   const epoch = selection ? epochs.find(e => e.epochId === selection) : epochs[0];
   const [input, setInput] = useState("");
@@ -86,8 +86,7 @@ export function Points({ visible, points, address }: { visible: boolean; points:
       <section className="page points-page" aria-labelledby="points-title">
         <div className="page-title">
           <div><h1 id="points-title">Points</h1>
-            <p>Reputation earned from real, settled inference. Each weekly epoch closes with a public audit hash.</p></div>
-          <Refresh loading={loading} refresh={points.refresh} />
+            <p>Settled payments earn reputation. Each week ends with a public audit.</p></div>
         </div>
         {refreshError && (
           <Notice tone={health ? "warning" : "error"}>
@@ -110,12 +109,13 @@ export function Points({ visible, points, address }: { visible: boolean; points:
                   </select>
                   <Icon name="down" size={14} />
                 </label>
-                {epoch && <span className={`badge ${epoch.status === "active" ? "secure" : ""}`}>{pretty(epoch.status)}</span>}
+                {epoch?.status === "active" && now >= epoch.startUnix && now < epoch.endUnix && <span className="badge secure">Active</span>}
               </div>
               <span className="epoch-dates">{epoch ? `${dateTime(epoch.startUnix, false)} – ${dateTime(epoch.endUnix, false)} UTC` :
                 loading ? "Loading epoch…" : "No epoch data available."}</span>
+              <Refresh loading={loading} refresh={points.refresh} />
             </div>
-            {epoch && <EpochTimeline epoch={epoch} />}
+            {epoch && <EpochTimeline epoch={epoch} now={now} />}
             <dl className="epoch-metrics">
               <div><dt>Channels</dt><dd>{number(epoch?.channels)}</dd></div>
               <div><dt>Buyers</dt><dd>{number(epoch?.buyers)}</dd></div>

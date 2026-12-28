@@ -20,23 +20,23 @@ export function Settings({ chat, light, toggleTheme }: { chat: V2ChatHook; light
       button={<Icon name="tune" size={17} label="Settings" />}>
       {() => (
         <>
-          <div className="setting">
+          <label className="setting">
             <span><strong>Light theme</strong></span>
             <Toggle checked={light} label="Light theme" onChange={toggleTheme} />
-          </div>
-          <div className="setting">
+          </label>
+          <label className="setting">
             <span><strong>Require encryption</strong>
               <small>{chat.usesRelay ? "For paid GPUs only. It doesn’t cover the free relay." : "Only chat with sellers that encrypt."}</small></span>
             <Toggle checked={chat.requireE2ee} label="Require encryption" onChange={chat.setRequireE2ee} />
-          </div>
-          <div className="setting">
+          </label>
+          <label className="setting">
             <span><strong>Save chat history</strong>
               <small>{chat.keepsHistory ? "Kept encrypted in this browser." : "Off. Chats end with this page."}</small></span>
             <Toggle checked={chat.keepsHistory} label="Save chat history" onChange={chat.setKeepsHistory} />
-          </div>
-          <button type="button" className="setting" aria-label="Export chats" disabled={chat.chats.length === 0}
+          </label>
+          <button type="button" className="setting" disabled={chat.chats.length === 0}
             onClick={() => download(chat.exportChats())}>
-            <span><strong>Export chats</strong><small>A JSON file. It has no keys in it, and is not encrypted.</small></span>
+            <span><strong>Export chats</strong><small>Downloads an unencrypted JSON file without wallet keys.</small></span>
             <Icon name="download" size={17} />
           </button>
         </>

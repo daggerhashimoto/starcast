@@ -26,7 +26,7 @@ describe("the demo", () => {
 
     const question = "a very private question";
     const reply = await say(page, question);
-    const pill = button(reply, "Inspect receipt for 0.00000176 USDC");
+    const pill = reply.getByRole("button", { name: /Inspect receipt for 0\.00000176 USDC 10 tokens/ });
     await pill.getByText("10 tokens").waitFor();
     await pill.getByRole("img", { name: "End-to-end encrypted", exact: true }).waitFor();
     await pill.click();

@@ -10,7 +10,7 @@ import { Encryption, RelayBadge, useModal } from "./ui.js";
 
 interface Command {
   id: string;
-  group: "Switch model" | "Go to" | "Actions";
+  group: (typeof groups)[number];
   label: string;
   /** Also found by these. */
   keywords?: string;
@@ -23,7 +23,7 @@ interface Command {
   run: () => void | Promise<string>;
 }
 
-const groups = ["Switch model", "Go to", "Actions"] as const;
+const groups = ["Switch model", "Go to", "Actions", "Chats"] as const;
 
 export const shortcutKeys = /Mac|iPhone|iPad/.test(navigator.userAgent) ? "⌘K" : "Ctrl K";
 
@@ -48,6 +48,7 @@ export function CommandPalette({
   const [active, setActive] = useState(0);
   const [status, setStatus] = useState("");
   const list = useRef<HTMLDivElement>(null);
+  const term = query.trim().toLowerCase();
 
   const commands: Command[] = [
     ...directory.offerings.filter(item => item.isReachable).map((item): Command => ({
@@ -110,6 +111,11 @@ export function CommandPalette({
         () => "Clipboard access is blocked. You can find the command in Connect & sell.",
       ),
     },
+    // Keep conversation titles out of the palette until someone searches for one.
+    ...chat.chats.filter(thread => term && thread.title.toLowerCase().includes(term)).map((thread): Command => ({
+      id: `chat:${thread.id}`, group: "Chats", label: thread.title, icon: "chat", isCurrent: thread.id === chat.activeChatId,
+      run: () => { chat.selectChat(thread.id); navigate("chat"); },
+    })),
   ];
   const scored = commands.flatMap(command => {
     const score = fuzzyScore(query, `${command.label} ${command.keywords ?? ""} ${command.group}`);
@@ -155,7 +161,7 @@ export function CommandPalette({
           <Icon name="search" size={18} />
           <input type="text" role="combobox" aria-label="Search commands" aria-expanded aria-controls={listId}
             aria-activedescendant={current && optionId(current)} autoComplete="off" spellCheck={false} autoFocus
-            placeholder="Switch model, go somewhere, do something" value={query} onKeyDown={onKeyDown}
+            placeholder="Search chats, models, actions" value={query} onKeyDown={onKeyDown}
             onChange={event => { setQuery(event.target.value); setActive(0); setStatus(""); }} />
           <kbd>Esc</kbd>
         </label>

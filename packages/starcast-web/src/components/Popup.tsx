@@ -39,9 +39,12 @@ export function Popup({ label, className, button, buttonClass, title, disabled, 
     }
     el.showPopover();
     place();
-    // From here the arrow keys move right away. A search field would open the keyboard on a phone.
+    // Let a keyboard user type straight away. Avoid bringing up the keyboard on touchscreens.
     const all = choices();
-    (all.find(row => row.getAttribute("aria-pressed") === "true") ?? all[0])?.focus({ preventScroll: true });
+    const selected = all.find(row => row.matches('[aria-pressed="true"],[aria-current="page"]'));
+    const search = matchMedia("(pointer: fine)").matches && el.querySelector<HTMLInputElement>('input[type="search"]');
+    (search || selected || all[0])?.focus({ preventScroll: true });
+    selected?.scrollIntoView({ block: "nearest" });
     window.addEventListener("resize", place);
     return () => window.removeEventListener("resize", place);
   }, [open]);
@@ -58,7 +61,7 @@ export function Popup({ label, className, button, buttonClass, title, disabled, 
     };
   }, [open]);
 
-  const choices = () => [...menu.current!.querySelectorAll<HTMLButtonElement>(rows)];
+  const choices = () => [...menu.current!.querySelectorAll<HTMLElement>(rows)];
   function close() {
     setOpen(false);
     trigger.current?.focus();
@@ -66,7 +69,7 @@ export function Popup({ label, className, button, buttonClass, title, disabled, 
   function onKeyDown(event: KeyboardEvent) {
     if (!open) return;
     if (event.key === "Escape") return close();
-    const typing = event.target instanceof HTMLInputElement;
+    const typing = event.target instanceof HTMLInputElement ? event.target : null;
     // The menu is part of the message form, which Enter in a field would send.
     if (typing && event.key === "Enter") event.preventDefault();
     if (typing && (event.key === "Home" || event.key === "End" || event.nativeEvent.isComposing)) return;
@@ -77,8 +80,8 @@ export function Popup({ label, className, button, buttonClass, title, disabled, 
       ArrowUp: at <= 0 ? all.length - 1 : at - 1,
       Home: 0,
       End: all.length - 1,
-      // In the search field it takes the first.
-      ...(typing && { Enter: 0 }),
+      // Without a query, Enter confirms the current model rather than switching sellers.
+      ...(typing && { Enter: typing.value ? 0 : Math.max(0, all.findIndex(row => row.ariaPressed === "true")) }),
     }[event.key];
     if (next === undefined || !all[next]) return;
     event.preventDefault();

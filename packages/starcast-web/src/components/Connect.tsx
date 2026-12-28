@@ -46,19 +46,19 @@ export function Connect({ selling, directory, points, selected }: ConnectProps) 
                 has to be open.</p></div>
           ) : (
             <div><h1 id="connect-title">Connect your tools</h1>
-              <p>Point your editor, agent or code at encrypted GPUs that you pay by the token.</p></div>
+              <p>Use Starcast from your editor, agent or app. Pay by the token.</p></div>
           )}
         </div>
         {selling ? (
           <ol className="guide seller-setup">
             <li>
               <h2>Build the seller node</h2>
-              <p>Needs Node.js 22.12 or later. Builds the protocol, directory, node and CLI in that order.</p>
+              <p>Use Node.js 22.12 or later to build the protocol, directory, node and CLI.</p>
               <Command value={BUILD_SELLER} />
             </li>
             <li>
               <h2>Set a price and start</h2>
-              <p>See what your GPU could earn, then run the command that comes out from the repository root.</p>
+              <p>Estimate what your GPU could earn, then run the generated command from the repository root.</p>
               <Earnings offerings={directory.offerings} />
               <details className="flags">
                 <summary>Other ways to start it<Icon name="down" size={14} /></summary>
@@ -75,7 +75,7 @@ export function Connect({ selling, directory, points, selected }: ConnectProps) 
           <ol className="guide buyer-setup">
             <li>
               <h2>Build the CLI and fund a wallet</h2>
-              <p>Needs Node.js 22.12 or later. The second line makes a wallet and deposits Testnet USDC.</p>
+              <p>Use Node.js 22.12 or later. The second command creates a wallet and deposits Testnet USDC.</p>
               <Command value={BUILD_CLI} />
               <Command value={INIT_WALLET} />
             </li>

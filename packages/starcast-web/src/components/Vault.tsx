@@ -15,19 +15,21 @@ interface VaultProps {
 
 export function Vault({ wallet, vault, chat, onClose, openReceipts }: VaultProps) {
   const setup = needsSetup(wallet);
+  const firstStep = !wallet.active && !wallet.isConnecting && !wallet.error;
   const busy = wallet.isConnecting || Boolean(vault.pending) || chat.isSettling || chat.isStreaming;
   return (
     <Drawer title="Wallet" onClose={onClose}>
       {setup && (
-        <section className="drawer-section wallet-setup">
+        <section className="drawer-section wallet-setup" data-start={firstStep}>
+          {firstStep && <img src="/starcast/jewel.png" width={78} height={78} alt="" />}
           <h3>{wallet.active ? "Finish setting up your wallet" : "Connect to Stellar Testnet"}</h3>
-          <p>Try a demo wallet in this browser or use your own Freighter account. Payments use Testnet USDC.</p>
+          <p>Pay for replies with Testnet USDC. Use a demo wallet in this browser or connect your Freighter account.</p>
           <Quickstart wallet={wallet} />
         </section>
       )}
       {wallet.address && (
         <>
-          <section className="drawer-section">
+          <section className="drawer-section wallet-identity">
             <div className="between">
               <h3>{wallet.mode === "demo" ? "Demo wallet" : "Freighter"}</h3>
               <button type="button" className="text-link" onClick={wallet.disconnect} disabled={busy}>
@@ -45,7 +47,7 @@ export function Vault({ wallet, vault, chat, onClose, openReceipts }: VaultProps
             )}
             {!setup && wallet.error && <Notice>{wallet.error}</Notice>}
           </section>
-          <section className="drawer-section" aria-label="Balance">
+          <section className="drawer-section wallet-balance" aria-label="Balance">
             <div className="between">
               <h3>Balance</h3>
               <Refresh loading={vault.loading} refresh={vault.refresh} />
@@ -57,6 +59,7 @@ export function Vault({ wallet, vault, chat, onClose, openReceipts }: VaultProps
               <div><dt>For network fees</dt><dd>{amount(vault.walletXlm)} XLM</dd></div>
             </dl>
             <button className="text-link" onClick={openReceipts}>
+              <Icon name="voucher" size={16} />
               {vault.status ? `${plural(vault.activeChannels, "open channel")} · Receipts` : "Receipts"}
             </button>
             {vault.error && <Notice>{vault.error}</Notice>}

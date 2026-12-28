@@ -1,17 +1,23 @@
 .messages { width: min(100%, var(--chat-width)); margin: 0 auto; padding-block: 24px 28px; font-size: var(--t4); line-height: 1.65; overflow-wrap: anywhere; }
-.messages li[data-role] + li { margin-top: 26px; }
-.messages li[data-role="user"] { display: flex; justify-content: flex-end; }
+.messages li[data-role] + li { margin-top: 30px; }
+.messages li[data-role="user"] { display: flex; justify-content: flex-end; align-items: center; gap: 8px; }
+@media (hover: hover) and (pointer: fine) {
+  .messages li[data-role="user"]:not(:hover, :focus-within) > .copy-btn:not(.positive) { opacity: 0; }
+}
 .user-turn { display: grid; justify-items: end; gap: 8px; min-width: 0; max-width: 84%; }
 .user-turn .file-chips { justify-content: flex-end; }
-.user-text { max-width: 100%; padding: 9px 15px 10px; white-space: pre-wrap; background: var(--raised); border-radius: var(--r2); }
-.answer-head { display: flex; align-items: center; gap: 7px; margin-bottom: 8px; color: var(--sub); font-size: var(--t2); font-weight: var(--medium); line-height: 1.5; }
+.user-text { max-width: 100%; padding: 10px 17px 11px; white-space: pre-wrap; background: var(--raised); border-radius: 19px 19px 6px 19px; }
+.answer-head { display: flex; align-items: center; gap: 9px; margin-bottom: 11px; color: var(--sub); font-size: var(--t3); font-weight: var(--medium); line-height: 1.5; }
 .message-note { margin-block: 6px; color: var(--muted); font-size: var(--t2); }
 .messages .notice { margin-top: 14px; }
 
 /* What a reply cost and who could read it, in one line under it. */
-.answer-foot { display: flex; align-items: center; gap: 4px; margin: 8px 0 0 -7px; line-height: 1.4; }
+.answer-foot { display: flex; align-items: center; gap: 4px; margin: 12px 0 0 -7px; line-height: 1.4; }
 .receipt-pill { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; min-height: 28px; padding: 3px 8px; color: var(--muted); font-size: var(--t2); text-align: left; border-radius: var(--r1); }
 .receipt-pill:hover { color: var(--text); background: var(--raised); }
+.receipt-arrow { margin-left: -6px; transform: rotate(-90deg); }
+.receipt-pill:hover .receipt-arrow { color: var(--accent); }
+.receipt-pill > .seal { margin-right: -5px; }
 .receipt-pill:hover .zeros { color: inherit; }
 .answer-foot > .badge { margin-left: 4px; }
 .meter { display: flex; align-items: center; gap: 14px; min-height: 28px; margin-top: 8px; color: var(--muted); font-size: var(--t2); white-space: nowrap; }
@@ -108,7 +114,10 @@ div.math-raw { margin-block: 1em; white-space: pre-wrap; }
 .hljs-deletion { color: var(--danger); }
 @media (max-width: 610px) {
   .messages { padding-block: 14px 16px; }
-  .user-turn { max-width: 92%; }
+  .messages li[data-role] + li { margin-top: 21px; }
+  .user-turn { max-width: 90%; }
+  .user-text { padding: 9px 14px; }
+  .answer-head { font-size: var(--t2); }
   .answer-foot { gap: 2px; }
   .receipt-pill { gap: 2px 10px; min-height: 36px; }
   .search-steps { display: none; }

@@ -44,6 +44,31 @@ async function runCommand(page: Page, query: string, name: RegExp) {
   await page.keyboard.press("Enter");
 }
 
+test("phone navigation returns focus on Escape and keeps the draft between pages", async () => {
+  net.addSeller();
+  const page = await openPage();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await listed(page);
+  const draft = page.getByLabel("Message", { exact: true });
+  await draft.fill("Compare the models");
+  const trigger = button(page, "Navigation");
+  const menu = page.getByRole("dialog", { name: "Navigation" });
+  await trigger.click();
+  await menu.waitFor();
+  await page.keyboard.press("Escape");
+  await menu.waitFor({ state: "detached" });
+  assert.ok(await trigger.evaluate(el => el === document.activeElement));
+  await trigger.click();
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  await page.getByRole("heading", { name: "Models", level: 1 }).waitFor();
+  await menu.waitFor({ state: "detached" });
+  await trigger.click();
+  await menu.getByRole("link", { name: "Chat" }).click();
+  await draft.waitFor();
+  assert.equal(await draft.inputValue(), "Compare the models");
+});
+
 describe("the command palette", () => {
   test("opens by key and button, moves with the arrows and closes again", async () => {
     twoSellers();
@@ -64,7 +89,7 @@ describe("the command palette", () => {
     await page.keyboard.press("Escape");
     await palette(page).waitFor({ state: "detached" });
 
-    await button(page, "Open command palette").click();
+    await page.getByRole("button", { name: /^Open command palette/ }).click();
     await palette(page).getByRole("combobox").fill("no such thing");
     await palette(page).getByText("Nothing matches “no such thing”.").waitFor();
     assert.equal(await options.count(), 0);
@@ -151,6 +176,56 @@ describe("a first message without a wallet", () => {
     assert.equal(await message(page).inputValue(), "");
     assert.equal(net.relay.requests.length, 0);
     assert.doesNotMatch(JSON.stringify(seller.requests), /private\?/);
+  });
+
+  test("keeps the chosen seller through setup and lets Escape return to the unsent draft", async () => {
+    const { small, large } = twoSellers();
+    const page = await openPage();
+    await page.goto(`${origin}/#models`);
+    await button(page, `Chat with ${LARGE}`).click();
+    await page.getByTitle("Choose model").getByText(LARGE, { exact: true }).waitFor();
+    await message(page).fill(text);
+    await message(page).press("Enter");
+    const choices = page.getByRole("group", { name: "How to start" });
+    await choices.getByText("Set up & send").waitFor();
+    assert.ok(await choices.evaluate(element => element === document.activeElement));
+    await page.keyboard.press("Escape");
+    assert.ok(await message(page).evaluate(element => element === document.activeElement));
+    assert.equal(await message(page).inputValue(), text);
+    assert.deepEqual(net.writes, []);
+    await message(page).press("Enter");
+    await choice(page, "Private").click();
+    await page.getByText(`You said: ${text}`, { exact: true }).waitFor();
+    assert.equal(small.requests.length, 0);
+    assert.equal(large.model.prompts.length, 1);
+  });
+
+  test("changing sellers cancels the queued send without losing the draft", async () => {
+    const { small, large } = twoSellers();
+    const page = await openPage();
+    await page.getByTitle("Choose model").getByText(MODEL, { exact: true }).waitFor();
+    let resume = () => {};
+    const held = new Promise<void>(resolve => { resume = resolve; });
+    await page.route("**/v1/testnet/faucet", async route => {
+      await held;
+      await route.fallback();
+    });
+    try {
+      await message(page).fill(text);
+      await message(page).press("Enter");
+      await choice(page, "Private").click();
+      const waiting = page.getByText("Sends once your wallet is ready", { exact: true });
+      await waiting.waitFor();
+      await page.getByTitle("Choose model").click();
+      await models(page).getByRole("button", { name: /H100 TEE/ }).click();
+      await waiting.waitFor({ state: "detached" });
+    } finally {
+      resume();
+    }
+    await page.getByRole("region", { name: "Wallet setup" }).waitFor({ state: "detached" });
+    await page.getByTitle("Choose model").getByText(LARGE, { exact: true }).waitFor();
+    assert.equal(await message(page).inputValue(), text);
+    assert.equal(small.requests.length + large.requests.length, 0);
   });
 
   test("goes to the free relay only when that was picked", async () => {
@@ -241,6 +316,10 @@ describe("a first message without a wallet", () => {
     goOn();
     await choice(page, "Free").waitFor();
     assert.deepEqual(await places(), before);
+    await message(page).fill(text);
+    assert.deepEqual(await places(), before);
+    await message(page).press("Enter");
+    await places();
   });
 
   test("has one way to go while the relay is down, and no word about the other", async () => {
@@ -254,16 +333,51 @@ describe("a first message without a wallet", () => {
 });
 
 describe("the chat", () => {
+  test("a disconnected reader can see the chat, choose how to continue, and return to the draft", async () => {
+    const seller = net.addSeller();
+    net.relay.isOn = true;
+    const page = await openPage();
+    await page.setViewportSize({ width: 320, height: 568 });
+    await startDemo(page);
+    const reply = await say(page, "A private question");
+    const wallet = await openVault(page);
+    await button(wallet, "Disconnect").click();
+    await button(wallet, "Connect Freighter").waitFor();
+    await button(wallet, "Close drawer").click();
+    await button(page, "Connect wallet").waitFor();
+    assert.ok(await reply.isVisible());
+    assert.equal(await choice(page, "Private").count(), 0);
+    const draft = page.getByLabel("Message", { exact: true });
+    await draft.fill("Another question");
+    await draft.press("Enter");
+    await choice(page, "Private").getByText("Resume & send").waitFor();
+    await choice(page, "Free").waitFor();
+    await page.keyboard.press("Escape");
+    await choice(page, "Private").waitFor({ state: "detached" });
+    assert.equal(await draft.inputValue(), "Another question");
+    assert.equal(seller.model.prompts.length, 1);
+    assert.equal(net.relay.requests.length, 0);
+  });
+
   test("the draft shows what it will cost with the model that was picked", async () => {
     const { large } = twoSellers();
     const page = await openPage();
     await page.getByTitle("Choose model").click();
     await models(page).getByRole("button", { name: /H100 TEE/ }).click();
     await page.getByTitle("Choose model").getByText(LARGE, { exact: true }).waitFor();
+    await page.getByRole("button", { name: /\$0.08 input · \$0.45 output per 1M tokens/ }).click();
+    const details = page.getByRole("dialog", { name: "Model details" });
+    await details.getByText(LARGE, { exact: true }).waitFor();
+    assert.equal(await button(details, "Chat on this GPU").count(), 0);
+    await page.keyboard.press("Escape");
     const text = "How would you compare these two plans?";
     await page.getByLabel("Message", { exact: true }).fill(text);
     const tokens = Math.ceil(Buffer.byteLength(text) / 3);
     await page.getByText(`≈ ${tokens} tokens · ${((tokens * 80) / 1e9).toFixed(9).replace(/0+$/, "")} USDC`).waitFor();
+    await page.getByRole("button", { name: /^≈/ }).click();
+    await details.getByText("$0.45", { exact: true }).waitFor();
+    await page.keyboard.press("Escape");
+    assert.equal(await page.getByLabel("Message", { exact: true }).inputValue(), text);
     assert.equal(large.requests.length, 0);
   });
 
@@ -470,7 +584,12 @@ describe("the chat", () => {
     await page.waitForFunction(() => document.getAnimations().every(animation => animation.playState !== "running"));
     assert.equal(await moving(), 0);
     await page.emulateMedia({ reducedMotion: "no-preference" });
-    await startDemo(page);
+    await listed(page);
+    assert.equal(await choice(page, "Private").count(), 0);
+    const demo = page.getByRole("group", { name: "How to start" }).getByRole("button", { name: /^Demo wallet/ });
+    await demo.getByText("Plaintext", { exact: true }).waitFor();
+    await demo.click();
+    await walletButton(page).getByText("0.20 USDC", { exact: true }).waitFor();
     // The light is for the first visit.
     await page.locator(".sc-rim").waitFor({ state: "detached" });
     const status = (text: string) => page.locator(".composer-bar").getByText(text, { exact: true });
@@ -534,6 +653,28 @@ describe("the chat", () => {
     forgive(/status of 429 .*\/v1\/testnet\/faucet\)/);
   });
 
+  test("finds a conversation in the palette without listing it before a search", async () => {
+    net.addSeller();
+    await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
+    const page = await openPage();
+    await startDemo(page);
+    await say(page, "Garden in Helsinki");
+    await button(page, "Copy message").click();
+    await page.getByTitle("Copied", { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), "Garden in Helsinki");
+    await button(page, "New chat").click();
+    await page.getByLabel("Message", { exact: true }).fill("Unsent draft");
+    await page.keyboard.press("ControlOrMeta+k");
+    await palette(page).waitFor();
+    assert.equal(await palette(page).getByText("Garden in Helsinki").count(), 0);
+    await palette(page).getByRole("combobox").fill("helsinki");
+    await palette(page).getByRole("option", { name: "Garden in Helsinki", selected: true }).waitFor();
+    await page.keyboard.press("Enter");
+    await page.getByText("You said: Garden in Helsinki").waitFor();
+    await button(page, "New chat").click();
+    assert.equal(await page.getByLabel("Message", { exact: true }).inputValue(), "Unsent draft");
+  });
+
   test("the sidebar searches, counts and folds, and stays folded", async () => {
     net.addSeller();
     const page = await openPage();
@@ -548,6 +689,10 @@ describe("the chat", () => {
     await button(page, "second one").waitFor({ state: "detached" });
     await button(page, "first question").click();
     await page.getByText("You said: first question").waitFor();
+    await button(page, "Clear search").click();
+    await button(page, "second one").waitFor();
+    assert.ok(await page.getByLabel("Search chats").evaluate(node => document.activeElement === node));
+    await threads.getByText("Today").waitFor();
     await button(page, "Collapse sidebar").click();
     await threads.waitFor({ state: "detached" });
     await button(page, "New chat").waitFor();
@@ -592,11 +737,11 @@ describe("the chat", () => {
       return [...new Set([...document.fonts].filter(font => font.status === "loaded").map(font => font.family.replaceAll('"', "")))].sort();
     });
     // The one for code waits until there is code.
-    assert.deepEqual(await loaded(), ["Inter"]);
+    assert.deepEqual(await loaded(), ["Baskervville", "Inter"]);
     await page.goto(`${origin}/#connect`);
     await page.locator(".command code").first().waitFor();
-    assert.deepEqual(await loaded(), ["Inter", "Plex"]);
-    assert.ok(fonts.length >= 2 && fonts.every(url => url.startsWith(`${origin}/starcast/`) && url.endsWith(".woff2")), String(fonts));
+    assert.deepEqual(await loaded(), ["Baskervville", "Inter", "Plex"]);
+    assert.ok(fonts.length >= 3 && fonts.every(url => url.startsWith(`${origin}/starcast/`) && url.endsWith(".woff2")), String(fonts));
   });
 });
 
@@ -634,6 +779,12 @@ describe("the models", () => {
     await page.getByRole("status").getByText("No models match these filters.").waitFor();
     await button(page, "Clear filters").click();
     await rows.nth(1).waitFor();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByRole("combobox", { name: "Sort models by" }).selectOption("Context");
+    assert.deepEqual(await order(), [LARGE, MODEL]);
+    await rows.first().getByText("262.1K", { exact: true }).waitFor();
+    await button(page, "Sort ascending").click();
+    assert.deepEqual(await order(), [MODEL, LARGE]);
     for (const [width, height] of [[1440, 900], [1000, 800], [900, 800], [390, 844], [320, 568]] as const) {
       await page.setViewportSize({ width, height });
       const cutOff = await page.locator(".models-page").evaluate(element => [...element.querySelectorAll("th, td, button, .badge")]
@@ -717,6 +868,22 @@ describe("points and selling", () => {
     await page.getByRole("combobox", { name: "Epoch" }).selectOption("2026-W51");
     await epoch.locator("strong").getByText("Finalized", { exact: true }).waitFor();
     await epoch.getByText("100% elapsed").waitFor();
+  });
+
+  test("a week that has ended is never marked active while the indexer catches up", async () => {
+    const page = await context.newPage();
+    await page.clock.setFixedTime(Date.UTC(2026, 11, 28, 1));
+    await page.goto(`${origin}/#points`);
+    const epoch = page.getByRole("region", { name: "Epoch overview" });
+    await epoch.getByText("Awaiting final audit").waitFor();
+    assert.equal(await epoch.getByText("Active", { exact: true }).count(), 0);
+    const board = page.getByRole("table", { name: "Leaderboard" });
+    await board.getByText("Eligible").waitFor();
+    for (const width of [390, 320]) {
+      await page.setViewportSize({ width, height: 690 });
+      assert.ok(await board.evaluate(el => el.scrollWidth <= el.clientWidth && el.parentElement!.scrollWidth <= el.parentElement!.clientWidth));
+      assert.ok(await board.locator("td[data-title=Channels]").first().isVisible());
+    }
   });
 
   test("an epoch without a ranking invites people in", async () => {

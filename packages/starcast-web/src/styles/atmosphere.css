@@ -1,23 +1,40 @@
-/* The glass ribbon behind the first visit. Keep its glint to the right of the choices. */
+/* Both sizes of the mark are local renders of the two wings in StarcastIcon. */
+.chat-mark { position: relative; display: grid; place-items: center; width: 92px; aspect-ratio: 1; margin: 0 auto 22px; pointer-events: none; }
+.chat-mark picture { position: relative; width: 100%; filter: drop-shadow(0 16px 18px var(--glint)); }
+.chat-mark picture img { display: block; width: 100%; height: auto; }
+.chat-mark::before {
+  content: "";
+  position: absolute;
+  width: 500%;
+  height: 240%;
+  background: radial-gradient(closest-side, var(--glint), transparent 88%);
+  opacity: .65;
+}
+.chat[data-sidebar="intro"] .chat-mark {
+  position: absolute;
+  top: 49%;
+  right: max(4%, (100% - var(--chat-width)) / 2);
+  width: min(34%, 350px, 44dvh);
+  margin: 0;
+  transform: translateY(-50%);
+}
+.chat[data-sidebar="intro"] .chat-mark::before { width: 195%; height: 160%; }
 .sc-rim {
   position: absolute;
-  z-index: -1;
-  bottom: max(-5%, 50% - 65vw);
-  /* At its widest the glint is 30vw from the right edge. Keep it beyond the setup buttons. */
-  right: min(0px, 70vw - 682px);
-  height: min(116%, 96vw);
+  height: 216%;
   aspect-ratio: 1672 / 941;
-  pointer-events: none;
+  right: -69%;
+  top: -35%;
   mix-blend-mode: var(--rim-blend);
   filter: var(--rim-filter);
-  opacity: var(--rim-opacity);
-  /* It ends above the message box. */
-  mask-image: linear-gradient(transparent, #000 18%, #000 calc(100% - 330px), transparent calc(100% - 162px)), linear-gradient(90deg, transparent 40%, #000 75%);
+  opacity: calc(.72 * var(--rim-opacity));
+  mask-image: linear-gradient(transparent, #000 22%, #000 53%, transparent 74%), linear-gradient(90deg, transparent 45%, #000 80% 91%, transparent);
   mask-composite: intersect;
 }
 .sc-rim > * { position: absolute; inset: 0; width: 100%; height: 100%; max-width: none; }
-.sc-grain { opacity: .55; mask-image: linear-gradient(90deg, transparent 16%, #000 65%); }
-.sc-stardust { opacity: .96; }
+.sc-grain { opacity: .65; }
+.sc-rim canvas:not(.sc-grain) { opacity: 0; transition: opacity .35s ease-out; }
+.sc-rim canvas[data-lit]:not(.sc-grain) { opacity: 1; }
 .sc-rim .sc-glint {
   inset: 54.5% auto auto 82.3%;
   width: 28%;
@@ -41,11 +58,17 @@
 }
 
 @media (max-width: 790px) {
-  /* Anchor the light above the heading as the setup and keyboard change height. */
-  .sc-rim {
-    bottom: calc(100% - 170px);
-    right: -76px;
-    height: 450px;
-    mask-image: linear-gradient(#000 54%, transparent 65%), linear-gradient(90deg, transparent 36%, #000 82%);
-  }
+  .chat-mark { width: 76px; margin-bottom: 16px; }
+  .chat[data-sidebar="intro"] .chat-mark { position: relative; inset: auto; width: 104px; margin: 0 auto 22px; transform: none; }
+  .sc-rim { right: -202%; height: 310%; top: -110%; }
+}
+@media (max-height: 740px) {
+  .chat-mark { width: 60px; margin-bottom: 12px; }
+  .chat:not([data-sidebar="intro"]):has(.quickstart) .chat-mark { width: 48px; }
+}
+@media (max-height: 740px) and (max-width: 790px) {
+  .chat[data-sidebar="intro"] .chat-mark { width: 64px; margin-bottom: 10px; }
+}
+@media (max-height: 610px) and (max-width: 790px) {
+  .chat[data-sidebar="intro"] .chat-mark { display: none; }
 }

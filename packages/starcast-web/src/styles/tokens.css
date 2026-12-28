@@ -1,21 +1,21 @@
 /* Starcast's glass catches mint light. Amber always calls attention to a warning or the relay. */
 :root {
   color-scheme: dark;
-  --bg: #050807;
-  --side: #080c0b;
-  --surface: #0e1412;
-  --raised: #151e1b;
-  --hover: #1c2925;
-  --menu: #111916;
-  --line: rgb(220 255 242 / .10);
-  --line-strong: rgb(220 255 242 / .19);
-  --text: #f1f6f5;
-  --sub: #bfccc8;
-  --muted: #91a39d;
-  --accent: #98f7d5;
-  --accent-hover: #a5f4d8;
-  --accent-ink: #06231a;
-  --tint: rgb(142 236 202 / .1);
+  --bg: #0b0e10;
+  --side: #101416;
+  --surface: #14191c;
+  --raised: #1b2125;
+  --hover: #222a2e;
+  --menu: #161b1e;
+  --line: rgb(223 240 244 / .10);
+  --line-strong: rgb(223 240 244 / .18);
+  --text: #f4f6f6;
+  --sub: #c0c8cc;
+  --muted: #97a3aa;
+  --accent: #96efce;
+  --accent-hover: #b6f9e1;
+  --accent-ink: #072920;
+  --tint: rgb(132 235 203 / .10);
   --danger: #ffaca2;
   --danger-bg: #261614;
   --warning: #f5bd89;
@@ -24,19 +24,19 @@
   --lift: 0 1px 2px rgb(0 0 0 / .3), 0 8px 24px rgb(0 0 0 / .24);
   --float: 0 2px 6px rgb(0 0 0 / .3), 0 24px 60px rgb(0 0 0 / .5);
 
-  --edge: linear-gradient(132deg, #7d918a, #3a4a45 22%, #2b3834 70%, #54695f);
-  --edge-lit: linear-gradient(132deg, #effffa, #96e1cb 14%, #6da38f 48%, #96fde1 80%, #d6efe5);
-  --face: linear-gradient(145deg, #141b19, #0b110f 70%, #0e1614);
+  --edge: linear-gradient(115deg, #40494c, #293337 58%, #354043);
+  --edge-lit: linear-gradient(115deg, #77c4b3, #41605f 40%, #345b59 76%, #89d5c1);
+  --face: linear-gradient(155deg, #1b2225, #151a1d 74%);
   --shine: linear-gradient(100deg, transparent, var(--accent) 65%, #eafff7);
   --bar: linear-gradient(90deg, #3f9a7c, #92f6d2 72%, #effff8);
-  --glint: rgb(111 245 197 / .22);
+  --glint: rgb(95 235 205 / .15);
 
   /* The ribbon of the first visit. */
   --rim-blend: screen;
   --rim-filter: none;
   --rim-opacity: 1;
 
-  --code-bg: #0f1212;
+  --code-bg: #101417;
   --code-ink: #dde4e2;
   --comment: #87918e;
   --keyword: #c9b6ff;
@@ -50,14 +50,14 @@
   --t4: 16px;
   --t5: 20px;
   --t6: 28px;
-  --t7: 56px;
+  --t7: 60px;
   --medium: 500;
   --bold: 600;
-  --r1: 7px;
-  --r2: 12px;
+  --r1: 9px;
+  --r2: 14px;
 
-  --rail-size: 260px;
-  --chat-width: 768px;
+  --rail-size: 288px;
+  --chat-width: 756px;
   --page-width: 1120px;
   --page-pad: 40px;
   --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
@@ -68,17 +68,17 @@
 
 :root[data-theme="light"] {
   color-scheme: light;
-  --bg: #f8faf9;
-  --side: #f0f4f2;
+  --bg: #f9fafb;
+  --side: #f2f5f6;
   --surface: #ffffff;
-  --raised: #f1f4f2;
-  --hover: #e9eeeb;
+  --raised: #edf1f2;
+  --hover: #e4ebeb;
   --menu: #ffffff;
   --line: rgb(13 41 31 / .1);
   --line-strong: rgb(13 41 31 / .2);
-  --text: #101614;
-  --sub: #45504c;
-  --muted: #54655f;
+  --text: #13191c;
+  --sub: #3e4c52;
+  --muted: #56656d;
   --accent: #086e50;
   --accent-hover: #065a41;
   --accent-ink: #ffffff;
@@ -91,12 +91,12 @@
   --lift: 0 1px 2px rgb(12 48 36 / .06), 0 8px 24px rgb(12 48 36 / .08);
   --float: 0 2px 6px rgb(12 48 36 / .06), 0 24px 60px rgb(12 48 36 / .18);
 
-  --edge: linear-gradient(132deg, #7fa496, #bccbc5 22%, #c9d5d0 70%, #93ada2);
+  --edge: linear-gradient(132deg, #bacbc8, #d3dfdf 50%, #bdcdce);
   --edge-lit: linear-gradient(132deg, #07543d, #3a9a7a 14%, #6bb197 48%, #1f8a68 80%, #07543d);
-  --face: linear-gradient(145deg, #ffffff, #fbfdfc 70%, #f4f8f6);
+  --face: linear-gradient(#fff, #fff);
   --shine: linear-gradient(100deg, transparent, var(--accent) 65%, #07543d);
   --bar: linear-gradient(90deg, #7cc2a8, #0a7d5b 72%, #07543d);
-  --glint: rgb(10 125 91 / .15);
+  --glint: rgb(20 125 112 / .11);
 
   /* On paper the light turns to ink. */
   --rim-blend: multiply;

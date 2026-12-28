@@ -8,6 +8,23 @@ export function Spinner() {
   return <Icon name="loading" className="spin" size={16} />;
 }
 
+export function SearchField({ label, placeholder, value, onChange, className = "" }: {
+  label: string; placeholder?: string; value: string; onChange: (value: string) => void; className?: string;
+}) {
+  const input = useRef<HTMLInputElement>(null);
+  return (
+    <div className={`input-shell ${className}`}>
+      <Icon name="search" size={16} />
+      <input type="search" ref={input} aria-label={label} placeholder={placeholder ?? label} value={value}
+        onChange={event => onChange(event.target.value)} />
+      {value && (
+        <button type="button" className="icon-btn clear-search" aria-label="Clear search"
+          onClick={() => { onChange(""); input.current?.focus(); }}><Icon name="close" size={14} /></button>
+      )}
+    </div>
+  );
+}
+
 export function CopyButton({ value, label, text = false }: { value: string; label: string; text?: boolean }) {
   const [state, setState] = useState<"Copy" | "Copied" | "Copy failed">("Copy");
   useEffect(() => { setState("Copy"); }, [value]);

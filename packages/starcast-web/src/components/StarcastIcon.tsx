@@ -5,6 +5,10 @@
 
 type Drawing = readonly [edge: string, facet?: string, detail?: string | null, style?: "line"];
 const drawings = {
+  menu: ["M3 7h18M3 12h18M3 17h12"],
+  chat: ["M5.5 3.5H21v12L18.5 18H10l-6 4v-4H3V6Z", "M8 9h8M8 13h4", null, "line"],
+  terminal: ["M3 6.5 5.5 4H21v13.5L18.5 20H3Z", "m7 9 3 3-3 3m6 0h4", null, "line"],
+  up: ["M12 20V4M5 11l7-7 7 7"],
   again: ["M21 11a9 9 0 0 0-15-5L3 9M3 13a9 9 0 0 0 15 5l3-3", "M3 3v6h6m6 6h6v6", null, "line"],
   wrap: ["M3 5h17M3 11h13a4 4 0 0 1 0 8h-5M3 17h3", "m14 15-4 4 4 3", null, "line"],
   commands: ["M8 8V5a3 3 0 1 0-3 3h14a3 3 0 1 0-3-3v14a3 3 0 1 0 3-3H5a3 3 0 1 0 3 3V8", "M9 9h6v6H9Z"],

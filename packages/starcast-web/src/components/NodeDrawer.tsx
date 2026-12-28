@@ -8,7 +8,7 @@ import { CopyValue, Drawer, Encryption } from "./ui.js";
 const protocols = { "openai-chat": "OpenAI Chat", "openai-responses": "OpenAI Responses", "anthropic-messages": "Anthropic Messages" };
 
 export function NodeDrawer({ item, probe, onClose, startChat }: {
-  item: DirectoryOffering; probe?: OfferingTelemetry; onClose: () => void; startChat: (id: string) => void;
+  item: DirectoryOffering; probe?: OfferingTelemetry; onClose: () => void; startChat?: (id: string) => void;
 }) {
   const { offering, manifest } = item;
   const pricing = offering.pricing_nusd;
@@ -22,7 +22,7 @@ export function NodeDrawer({ item, probe, onClose, startChat }: {
           <p>{gpuName(item)} · {gpuSpecs(item)}</p>
         </div>
         <div className="badges"><Encryption active={item.supportsE2ee} /><Capabilities item={item} /></div>
-        <button type="button" className="btn primary" disabled={!item.isReachable} onClick={() => startChat(item.id)}>Chat on this GPU</button>
+        {startChat && <button type="button" className="btn primary" disabled={!item.isReachable} onClick={() => startChat(item.id)}>Chat on this GPU</button>}
         {!item.isReachable && <p className="warning">This browser can’t call the seller directly.</p>}
       </section>
       <section className="drawer-section">

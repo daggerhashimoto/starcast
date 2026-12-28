@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 import type { ChatMessage, ReclaimResult, RelayNote, SettleResult, TurnReceipt, V2ChatHook, VaultHook, WalletHook } from "../hooks/index.js";
-import { amount, number, plural, shorten } from "./format.js";
+import { amount, dateTime, number, plural, shorten } from "./format.js";
 import { Icon } from "./StarcastIcon.js";
 import { CopyValue, Drawer, Encryption, Money, Notice, RelayBadge, Spinner } from "./ui.js";
 
@@ -9,10 +9,14 @@ export function billedMessages(messages: ChatMessage[]) {
     message.role === "assistant" && message.receipt !== null);
 }
 
-function ReceiptDetail({ receipt, encrypted }: { receipt: TurnReceipt; encrypted: boolean }) {
+function ReceiptDetail({ receipt, encrypted, model, createdAt }: Pick<ChatMessage, "encrypted" | "model" | "createdAt"> & { receipt: TurnReceipt }) {
   const { usage } = receipt;
   return (
     <section className="drawer-section receipt-detail">
+      <div className="receipt-model">
+        <h3><Icon name="voucher" size={17} />{model}</h3>
+        <p>{dateTime(createdAt / 1000)}</p>
+      </div>
       <div className="between">
         <p className="big-amount"><Money value={amount(receipt.turnCostUsdc)} /> <span>USDC</span></p>
         <Encryption active={encrypted} />
@@ -109,6 +113,9 @@ export function Receipts({ open, receiptId, inspect, onClose, openVault, wallet,
 
   const receipts = chat.messages.filter(message => message.receipt || message.relay?.responseHash);
   const selected = receipts.find(message => message.id === receiptId) ?? receipts.at(-1);
+  const index = selected ? receipts.indexOf(selected) : -1;
+  const previous = receipts[index - 1];
+  const next = receipts[index + 1];
   const busy = chat.isSettling || chat.isStreaming || Boolean(vault.pending) || wallet.isConnecting;
   async function settle() {
     setResults(null);
@@ -135,8 +142,17 @@ export function Receipts({ open, receiptId, inspect, onClose, openVault, wallet,
   return (
     <Drawer title="Receipts" onClose={onClose}>
       <div ref={detail} tabIndex={-1}>
+        {receipts.length > 1 && (
+          <div className="receipt-nav">
+            <button type="button" className="icon-btn" aria-label="Previous reply" disabled={!previous}
+              onClick={() => previous && inspect(previous.id)}><Icon name="down" size={16} /></button>
+            <span role="status">Reply {index + 1} of {receipts.length}</span>
+            <button type="button" className="icon-btn" aria-label="Next reply" disabled={!next}
+              onClick={() => next && inspect(next.id)}><Icon name="down" size={16} /></button>
+          </div>
+        )}
         {selected?.receipt ? (
-          <ReceiptDetail receipt={selected.receipt} encrypted={selected.encrypted} />
+          <ReceiptDetail receipt={selected.receipt} encrypted={selected.encrypted} model={selected.model} createdAt={selected.createdAt} />
         ) : selected?.relay ? (
           <RelayDetail message={{ ...selected, relay: selected.relay }} />
         ) : (
