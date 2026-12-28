@@ -174,6 +174,15 @@ describe("the free relay", () => {
     await command.getByText("On, paid GPUs only", { exact: true }).waitFor();
     await assertNotCalledEncrypted(command);
     await page.keyboard.press("Escape");
+    // With the receipt total and a long title, the relay disclosure still fits on a small phone.
+    await page.setViewportSize({ width: 320, height: 568 });
+    const head = page.locator(".chat-head");
+    await head.getByText(LABEL, { exact: true }).waitFor();
+    assert.ok(await head.evaluate(element => element.scrollWidth <= element.clientWidth));
+    await receiptsButton(page).click();
+    await receipts(page).waitFor();
+    await page.keyboard.press("Escape");
+    await receipts(page).waitFor({ state: "detached" });
     await page.setViewportSize({ width: 390, height: 844 });
     await button(page, "Open chat history").click();
     await assertNotCalledEncrypted(page.getByRole("dialog", { name: "Chats", exact: true }));

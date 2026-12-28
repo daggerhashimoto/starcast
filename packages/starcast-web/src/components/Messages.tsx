@@ -118,7 +118,10 @@ const Answer = memo(function Answer({ message }: { message: ChatMessage }) {
   const plain = <PlainText text={text} className="plain-text" />;
   return (
     <>
-      <p className="answer-head">{message.model}</p>
+      <p className="answer-head">
+        <Icon name={message.relay ? "relay" : "model"} size={15} className={message.relay ? "warning" : "model-icon"} />
+        {message.model}
+      </p>
       {omittedMessages > 0 && <p className="message-note">
         {plural(omittedMessages, "earlier message")} left out to fit this model’s context window.
       </p>}

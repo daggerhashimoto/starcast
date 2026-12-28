@@ -1,6 +1,7 @@
 import type { FreeRelayHook, RelayModel } from "../hooks/index.js";
 import { compact } from "./format.js";
 import { daily, replyLimit } from "./relayWords.js";
+import { Icon } from "./StarcastIcon.js";
 import { RelayBadge } from "./ui.js";
 
 /** What the relay says a free model can do. */
@@ -34,7 +35,7 @@ export function RelayModels({ relay, models, selected, startChat }: {
               <p>{[daily(allowance), replyLimit(allowance), `${compact(model.contextTokens)} context`].filter(Boolean).join(" · ")}</p>
               <div className="badges"><RelayAbilities model={model} /></div>
               <button type="button" className="btn compact" aria-label={`Chat free with ${model.name}`}
-                onClick={() => startChat(model.id)}>Chat free</button>
+                onClick={() => startChat(model.id)}>Chat free<Icon name="send" size={14} /></button>
             </li>
           );
         })}

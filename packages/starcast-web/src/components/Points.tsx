@@ -23,14 +23,33 @@ function EpochTimeline({ epoch }: { epoch: PointsEpoch }) {
         aria-valuenow={Math.floor(elapsed * 100)}>
         <span style={{ width: `${elapsed * 100}%` }} />
       </div>
+      <ol className="timeline-days" aria-hidden="true">
+        {["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map(day => <li key={day}>{day}</li>)}
+      </ol>
+    </div>
+  );
+}
+
+/** One bar per digit of the published audit hash. Keep the full text selectable and copyable. */
+function AuditHash({ hash }: { hash: string }) {
+  if (!/^[a-f0-9]{64}$/i.test(hash)) return <CopyValue value={hash} label="audit hash" full />;
+  return (
+    <div className="audit-hash">
+      <svg viewBox="0 0 256 36" preserveAspectRatio="none" aria-hidden="true">
+        {[...hash].map((digit, i) => {
+          const height = 6 + 2 * parseInt(digit, 16);
+          return <rect key={i} x={4 * i} y={36 - height} width="2.4" height={height} />;
+        })}
+      </svg>
+      <CopyValue value={hash} label="audit hash" full />
     </div>
   );
 }
 
 const mechanics = [
-  ["Verified uptime", "The directory tests sellers around the clock. Below an 80% pass rate a seller earns nothing, and a steady record earns more."],
-  ["Honest volume", "Points follow the protocol fees of channels that settled on Stellar. Many independent buyers count for more than one large one."],
-  ["Guards against wash trading", "Tiny channels, money that goes in a circle and buyers who share a funding source with the seller are left out."],
+  ["meter", "Verified uptime", "The directory tests sellers around the clock. Below an 80% pass rate a seller earns nothing, and a steady record earns more."],
+  ["credits", "Honest volume", "Points follow the protocol fees of channels that settled on Stellar. Many independent buyers count for more than one large one."],
+  ["guard", "Guards against wash trading", "Tiny channels, money that goes in a circle and buyers who share a funding source with the seller are left out."],
 ] as const;
 
 export function Points({ visible, points, address }: { visible: boolean; points: PointsHook; address: string | null }) {
@@ -75,7 +94,7 @@ export function Points({ visible, points, address }: { visible: boolean; points:
             {health ? "Couldn’t refresh points. Showing the last available data." : "Points unavailable."} {refreshError}
           </Notice>
         )}
-        <section className="epoch panel" aria-label="Epoch overview">
+        <section className="epoch glass" aria-label="Epoch overview">
           <div className="epoch-main">
             <div className="between">
               <div className="inline">
@@ -107,7 +126,7 @@ export function Points({ visible, points, address }: { visible: boolean; points:
           </div>
           <div className="epoch-audit">
             <h3>Audit hash (SHA-256)</h3>
-            {epoch?.auditHash ? <CopyValue value={epoch.auditHash} label="audit hash" full /> :
+            {epoch?.auditHash ? <AuditHash hash={epoch.auditHash} /> :
               <p>Published once the epoch’s audit report is ready.</p>}
             {epoch && !epoch.historyComplete && <p className="warning">Ledger history is incomplete for this epoch.</p>}
             <p className="indexer">
@@ -138,7 +157,7 @@ export function Points({ visible, points, address }: { visible: boolean; points:
               <tbody>
                 {board.entries.map(entry => (
                   <tr key={entry.address}>
-                    <td>{entry.rank}</td>
+                    <td><span className="rank" data-rank={entry.rank}>{entry.rank}</span></td>
                     <td>
                       <div className="copy-value">
                         <button type="button" className="text-link mono" title={entry.address}
@@ -197,7 +216,9 @@ export function Points({ visible, points, address }: { visible: boolean; points:
         </section>
         </div>
         <section className="mechanics" aria-label="How points work">
-          {mechanics.map(([name, text]) => <div key={name}><h3>{name}</h3><p>{text}</p></div>)}
+          {mechanics.map(([icon, name, text]) => (
+            <div key={name}><h3><Icon name={icon} />{name}</h3><p>{text}</p></div>
+          ))}
         </section>
         <p className="fine-print">Starcast Points track loyalty and reputation and have no monetary value.</p>
       </section>

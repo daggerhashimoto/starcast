@@ -7,7 +7,7 @@ import { matches, relayMatches } from "./ModelPicker.js";
 import { NodeDrawer } from "./NodeDrawer.js";
 import { PriceSpeed } from "./PriceSpeed.js";
 import { RelayModels } from "./RelayModels.js";
-import { Icon } from "./StarcastIcon.js";
+import { Icon, type IconName } from "./StarcastIcon.js";
 import { Encryption, Notice, Refresh, Spinner } from "./ui.js";
 
 interface ModelsProps {
@@ -74,7 +74,9 @@ export function Models({ relay, directory, telemetry, selected, startChat }: Mod
         <div className="page-title">
           <div>
             <h1 id="models-title">Models</h1>
-            <p>{offerings.length > 0 && `${plural(fleet.models, "model")} from ${plural(fleet.sellers, "seller")}, ${fleet.encrypted === fleet.models ? "all" : fleet.encrypted} encrypted. `}
+            <p>{offerings.length > 0 && <span className="market-count">
+              {plural(fleet.models, "model")} from {plural(fleet.sellers, "seller")}, {fleet.encrypted === fleet.models ? "all" : fleet.encrypted} encrypted.
+            </span>}
               Every listing is signed by its seller and checked in your browser.</p>
           </div>
         </div>
@@ -129,8 +131,8 @@ export function Models({ relay, directory, telemetry, selected, startChat }: Mod
         {free.length > 0 && <RelayModels relay={relay} models={free} selected={selected} startChat={startChat} />}
         {!onlyFree && (
           <div className="more-tools">
-            <More title="What would it cost?"><CostEstimator offerings={offerings.filter(item => item.isReachable)} /></More>
-            {rows.length > 1 && <More title="Compare speed and price"><PriceSpeed offerings={rows} inspect={setInspected} /></More>}
+            <More title="What would it cost?" icon="meter"><CostEstimator offerings={offerings.filter(item => item.isReachable)} /></More>
+            {rows.length > 1 && <More title="Compare speed and price" icon="benchmarks"><PriceSpeed offerings={rows} inspect={setInspected} /></More>}
           </div>
         )}
         <p className="fine-print">Prices are USD per 1M tokens. Scores and speed come from test requests that the directory sends to every
@@ -152,11 +154,11 @@ export function Models({ relay, directory, telemetry, selected, startChat }: Mod
 }
 
 /** Something that few need, folded away until they do. */
-function More({ title, children }: { title: string; children: ReactNode }) {
+function More({ title, icon, children }: { title: string; icon: IconName; children: ReactNode }) {
   const [open, setOpen] = useState(false);
   return (
     <details className="more panel" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
-      <summary>{title}<Icon name="down" size={14} /></summary>
+      <summary><Icon name={icon} size={17} />{title}<Icon name="down" size={14} /></summary>
       {open && children}
     </details>
   );
@@ -187,7 +189,9 @@ function Row({ item, score, hasFailed, chosen, startChat, inspect }: {
       </td>
       <td className="row-action">
         <button type="button" className="btn compact" disabled={!item.isReachable} aria-label={`Chat with ${offering.service_id}`}
-          title={item.isReachable ? undefined : "This browser can’t call the seller directly"} onClick={() => startChat(item.id)}>Chat</button>
+          title={item.isReachable ? undefined : "This browser can’t call the seller directly"} onClick={() => startChat(item.id)}>
+          Chat<Icon name="send" size={14} />
+        </button>
       </td>
     </tr>
   );

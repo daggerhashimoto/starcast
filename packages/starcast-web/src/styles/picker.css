@@ -1,6 +1,6 @@
 /* Menus: models, effort and settings. */
 .popup-root { display: flex; min-width: 0; }
-.popup-root:has(.effort-toggle, .icon-btn) { flex: none; }
+.popup-root:has(> .effort-toggle, > .icon-btn) { flex: none; }
 .popup { position: fixed; inset: auto; margin: 0; overflow: clip; color: var(--text); background: var(--menu); border: 1px solid var(--line-strong); border-radius: var(--r2); box-shadow: var(--float); animation: appear .12s ease-out; }
 .toggle-hardware { flex: none; color: var(--muted); font-weight: 400; }
 .popup-root .caret { color: var(--muted); }
@@ -8,7 +8,7 @@
 .effort-menu { width: min(318px, calc(100vw - 24px)); padding: 6px; overflow: auto; }
 .effort-head { padding: 6px 10px 8px; color: var(--muted); font-size: var(--t2); }
 .effort-level { display: grid; grid-template-columns: 18px 58px minmax(0, 1fr); align-items: center; gap: 0 8px; width: 100%; min-height: 38px; padding: 6px 10px; text-align: left; border-radius: var(--r1); }
-.effort-level:hover, .effort-level[aria-pressed="true"] { background: var(--hover); }
+.effort-level:hover { background: var(--hover); }
 .effort-level strong { font-weight: var(--medium); }
 .effort-level small { color: var(--muted); font-size: var(--t2); }
 
@@ -19,7 +19,7 @@
 .menu-handoff { padding: 4px 10px; color: var(--muted); font-size: var(--t2); }
 .menu-note { display: flex; align-items: center; gap: 9px; padding: 14px 10px; }
 .menu-list { flex: 1 1 auto; min-height: 0; overflow: hidden auto; overscroll-behavior: contain; }
-.menu-compare { display: flex; flex: none; align-items: center; min-height: 38px; padding: 0 10px; color: var(--sub); border-radius: var(--r1); }
+.menu-compare { display: flex; flex: none; align-items: center; min-height: 38px; padding: 0 10px; color: var(--accent); border-radius: var(--r1); }
 .menu-compare:hover { color: var(--text); background: var(--hover); }
 .pick-group + .pick-group { margin-top: 8px; }
 /* Who can read along stays in sight while its models scroll by. */
@@ -28,7 +28,10 @@
 .pick-label small { color: var(--muted); font-size: var(--t2); }
 .pick-label .pick-unit { margin-left: auto; white-space: nowrap; }
 .sc-pick { display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; align-items: center; gap: 1px 8px; width: 100%; padding: 8px 10px; color: var(--muted); font-size: var(--t2); text-align: left; border-radius: var(--r1); }
-.sc-pick:enabled:hover, .sc-pick[aria-pressed="true"] { background: var(--hover); }
+.sc-pick:enabled:hover { background: var(--hover); }
+.sc-pick[aria-pressed="true"], .effort-level[aria-pressed="true"] { background: var(--tint); }
+.relay-group .sc-pick[aria-pressed="true"] { background: var(--warning-bg); }
+.relay-group .pick-mark { color: var(--warning); }
 .sc-pick:focus-visible { outline-offset: -2px; }
 .sc-pick:disabled { opacity: 1; }
 .sc-pick:disabled > :not(.pick-badges) { opacity: .6; }

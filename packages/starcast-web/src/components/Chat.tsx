@@ -17,7 +17,7 @@ import { billedMessages } from "./Receipts.js";
 import { RELAY_LABEL } from "./relayWords.js";
 import { useRestoring } from "./restoring.js";
 import { sendLight } from "./ribbonLight.js";
-import { Icon } from "./StarcastIcon.js";
+import { Icon, Star } from "./StarcastIcon.js";
 import { Drawer, Money, Notice, Spinner } from "./ui.js";
 import { SearchToggle } from "./WebSearch.js";
 
@@ -77,6 +77,8 @@ export function Chat({ visible, covered, chat, vault, wallet, relay, directory, 
    * first message waits for the wallet and goes out, so that the box does not leave its place and come back.
    */
   const isFirstVisit = !isRestoring && empty && (mustChoose || !!waiting || isLeaving) && chat.chats.length === 0 && (startedDemo || !wallet.hasDemoWallet);
+  // Leave the whole window to the first visit without changing a saved sidebar preference.
+  const sidebar = isFirstVisit ? "intro" : rail;
   const total = billedMessages(chat.messages).reduce((sum, m) => sum + m.receipt.turnCostUsdc, 0);
   const isPlaintext = !!chat.selectedOffering && !chat.e2eeActive && !chat.requireE2ee;
 
@@ -206,21 +208,21 @@ export function Chat({ visible, covered, chat, vault, wallet, relay, directory, 
   );
 
   return (
-    <section className="chat" aria-label="Chat" hidden={!visible} data-sidebar={rail} data-restoring={isRestoring}>
-      {rail === "open" && <aside className="desktop-rail" aria-label="Chat history">{history(() => setRail("folded"))}</aside>}
+    <section className="chat" aria-label="Chat" hidden={!visible} data-sidebar={sidebar} data-restoring={isRestoring}>
+      {sidebar === "open" && <aside className="desktop-rail" aria-label="Chat history">{history(() => setRail("folded"))}</aside>}
       {showHistory && (
         <Drawer title="Chats" side="left" onClose={() => setShowHistory(false)}>{history()}</Drawer>
       )}
       <div className="conversation" data-empty={empty}>
-        {isFirstVisit && <Backdrop paused={!visible || covered || showHistory} />}
         <header className="chat-head">
-          <button type="button" aria-label="Open chat history" title="Chats" className="icon-btn show-history"
+          <button type="button" aria-label="Open chat history" title="Chats" className="icon-btn show-history" hidden={isFirstVisit}
             aria-haspopup="dialog" onClick={() => setShowHistory(true)}><Icon name="sidebar" size={17} /></button>
-          {rail === "folded" && (
+          {sidebar === "folded" && (
             <button type="button" className="icon-btn unfold" aria-label="Expand sidebar" title="Expand sidebar" onClick={() => setRail("open")}>
               <Icon name="sidebar" size={17} /></button>
           )}
-          <button type="button" className="icon-btn head-new" aria-label="New chat" title="New chat" onClick={newChat}>
+          <button type="button" className="icon-btn head-new" aria-label="New chat" title="New chat" onClick={newChat}
+            hidden={isFirstVisit && !text && files.length === 0}>
             <Icon name="compose" size={17} /></button>
           {!empty && <h1 className="truncate" title={chat.activeChat?.title}>{chat.activeChat?.title}</h1>}
           {/* The message box says this too, but not while a reply comes in. */}
@@ -231,6 +233,7 @@ export function Chat({ visible, covered, chat, vault, wallet, relay, directory, 
           {(wallet.active || total > 0 || vault.activeChannels > 0) && (
             <button type="button" className="cost-button" aria-haspopup="dialog"
               title={`Receipts & channels · ${plural(vault.activeChannels, "open channel")}`} onClick={() => openReceipts()}>
+              <Icon name="voucher" size={15} />
               {total > 0 && <span><Money value={amount(total)} /> USDC</span>}
               <span className={total > 0 ? "sr-only" : ""}>Receipts</span>
             </button>
@@ -251,15 +254,17 @@ export function Chat({ visible, covered, chat, vault, wallet, relay, directory, 
         }}>
           {empty ? (
             <div className="welcome">
+              {isFirstVisit && <Backdrop paused={!visible || covered || showHistory} />}
               <div className="hero" data-first={isFirstVisit}>
                 {isFirstVisit ? (
                   <>
-                    <h1>Private intelligence, verified per&nbsp;token</h1>
+                    <h1>Private intelligence, <em>verified per&nbsp;token</em></h1>
                     <p>Chat with open models on independent GPUs, and pay only for the tokens you use.</p>
                   </>
                 ) : (
                   <>
-                    <h1>{chat.usesRelay ? "Ask anything, for free" : isPrivate ? "Ask anything, in private" : "Ask anything"}</h1>
+                    <div className="chat-mark" aria-hidden="true"><Star size={36} /></div>
+                    <h1>{chat.usesRelay ? "Ask anything, for free" : isPrivate ? <>Ask anything, <em>in private</em></> : "Ask anything"}</h1>
                     {chat.usesRelay ? (
                       <p>Starcast’s relay can read what you send here. <button type="button" className="text-link"
                         onClick={() => { chat.selectModel(null); input.current?.focus(); }}>Chat privately instead</button></p>
@@ -325,7 +330,7 @@ function Composer(props: ComposerProps) {
   const isPlaintext = !!chat.selectedOffering && !chat.e2eeActive && !chat.requireE2ee;
   return (
     <>
-      <form className="composer" onSubmit={event => { event.preventDefault(); send(); }}>
+      <form className="composer glass" onSubmit={event => { event.preventDefault(); send(); }}>
         {isPlaintext && hasEncrypted(chat) && <p className="file-note warning" role="status"><Icon name="exposed" size={13} />{PLAINTEXT_HANDOFF}</p>}
         <FileTray chat={chat} />
         <textarea aria-label="Message" ref={input} rows={1} dir="auto" placeholder="Message Starcast…"

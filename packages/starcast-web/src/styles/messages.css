@@ -4,12 +4,12 @@
 .user-turn { display: grid; justify-items: end; gap: 8px; min-width: 0; max-width: 84%; }
 .user-turn .file-chips { justify-content: flex-end; }
 .user-text { max-width: 100%; padding: 9px 15px 10px; white-space: pre-wrap; background: var(--raised); border-radius: var(--r2); }
-.answer-head { margin-bottom: 6px; color: var(--muted); font-size: var(--t2); line-height: 1.5; }
+.answer-head { display: flex; align-items: center; gap: 7px; margin-bottom: 8px; color: var(--sub); font-size: var(--t2); font-weight: var(--medium); line-height: 1.5; }
 .message-note { margin-block: 6px; color: var(--muted); font-size: var(--t2); }
 .messages .notice { margin-top: 14px; }
 
 /* What a reply cost and who could read it, in one line under it. */
-.answer-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin: 8px 0 0 -7px; line-height: 1.4; }
+.answer-foot { display: flex; align-items: center; gap: 4px; margin: 8px 0 0 -7px; line-height: 1.4; }
 .receipt-pill { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; min-height: 28px; padding: 3px 8px; color: var(--muted); font-size: var(--t2); text-align: left; border-radius: var(--r1); }
 .receipt-pill:hover { color: var(--text); background: var(--raised); }
 .receipt-pill:hover .zeros { color: inherit; }

@@ -134,15 +134,20 @@ describe("a first message without a wallet", () => {
     net.relay.isOn = true;
     const page = await openPage();
     await choice(page, "Free").waitFor();
+    const history = page.getByRole("complementary", { name: "Chat history" });
+    assert.ok(!await history.isVisible());
+    assert.ok(!await button(page, "New chat").isVisible());
     // The one that keeps messages private comes first.
     assert.deepEqual(await page.getByRole("group", { name: "How to start" }).getByRole("button").locator("strong").allInnerTexts(), ["Private", "Free"]);
     await message(page).fill(text);
+    await button(page, "New chat").waitFor();
     await message(page).press("Enter");
     await page.getByRole("alert").getByText("Choose how to send it", { exact: true }).waitFor();
     assert.equal(await message(page).inputValue(), text);
     assert.equal(seller.requests.length + net.relay.requests.length, 0);
     await choice(page, "Private").click();
     await page.getByText(`You said: ${text}`, { exact: true }).waitFor();
+    assert.ok(await history.isVisible());
     assert.equal(await message(page).inputValue(), "");
     assert.equal(net.relay.requests.length, 0);
     assert.doesNotMatch(JSON.stringify(seller.requests), /private\?/);
@@ -220,15 +225,22 @@ describe("a first message without a wallet", () => {
     });
     await page.goto(origin);
     await listed(page);
-    const place = async () => {
-      const { x, y, width } = (await choice(page, "Private").boundingBox())!;
-      return [x, y, width].map(Math.round);
+    await page.evaluate(() => document.fonts.ready);
+    const places = async () => {
+      const boxes: number[][] = [];
+      for (const [width, height] of [[1280, 720], [390, 844], [360, 640]] as const) {
+        await page.setViewportSize({ width, height });
+        assert.deepEqual(await misfits(page), [], `${width} x ${height}`);
+        const box = (await choice(page, "Private").boundingBox())!;
+        boxes.push([box.x, box.y, box.width].map(Math.round));
+      }
+      return boxes;
     };
-    const before = await place();
+    const before = await places();
     assert.equal(await page.getByRole("group", { name: "How to start" }).getByRole("button").count(), 1);
     goOn();
     await choice(page, "Free").waitFor();
-    assert.deepEqual(await place(), before);
+    assert.deepEqual(await places(), before);
   });
 
   test("has one way to go while the relay is down, and no word about the other", async () => {
@@ -681,6 +693,7 @@ describe("the models", () => {
 
 describe("points and selling", () => {
   test("the epoch shows its progress, and reasons come in words", async () => {
+    await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
     const page = await context.newPage();
     await page.clock.setFixedTime(1_798_243_919_000);
     await page.goto(`${origin}/#points`);
@@ -688,7 +701,8 @@ describe("points and selling", () => {
     await epoch.getByText("1d 23h remaining").waitFor();
     await epoch.getByText("71.5% elapsed").waitFor();
     assert.equal(await epoch.getByRole("progressbar", { name: "Epoch progress" }).getAttribute("aria-valuenow"), "71");
-    await button(epoch, "Copy audit hash").waitFor();
+    await button(epoch, "Copy audit hash").click();
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), "35".repeat(32));
     const mechanics = page.getByRole("region", { name: "How points work" });
     for (const name of ["Verified uptime", "Honest volume", "Guards against wash trading"]) {
       await mechanics.getByRole("heading", { name, exact: true }).waitFor();

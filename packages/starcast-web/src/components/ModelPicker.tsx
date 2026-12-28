@@ -59,6 +59,7 @@ export function ModelPicker({ chat, relay, directory, telemetry }: ModelPickerPr
   const isLoading = chat.usesRelay ? relay.loading : directory.loading;
   return (
     <Popup label="Choose model" className="sc-model-menu" buttonClass="model-toggle" title="Choose model" rows=".sc-pick:enabled" button={<>
+      <Icon name={relayModel ? "relay" : "model"} size={16} className={relayModel ? "warning" : "model-icon"} />
       <span className="truncate">{relayModel?.name ?? model?.offering.service_id ?? (isLoading ? "Checking models…" : "Choose model")}</span>
       {relayModel ? <span className="toggle-hardware">Free</span> : model && <span className="toggle-hardware">{gpuName(model)}</span>}
       {model && !model.isReachable && <span className="badge warning">Unreachable</span>}

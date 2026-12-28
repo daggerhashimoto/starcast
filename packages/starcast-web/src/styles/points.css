@@ -1,20 +1,26 @@
-.epoch { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); }
+.epoch { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); --cut: 16px; }
 .epoch-main, .epoch-audit { padding: 20px 24px 24px; }
 .epoch-audit { display: flex; flex-direction: column; gap: 10px; border-left: 1px solid var(--line); }
 .epoch-dates { color: var(--muted); font-size: var(--t2); }
 .timeline { margin-top: 20px; }
 .timeline .between { align-items: baseline; margin-bottom: 10px; }
-.timeline strong { font-size: var(--t5); letter-spacing: -.02em; }
+.timeline strong { font-size: 24px; font-weight: 540; letter-spacing: -.032em; line-height: 1.2; }
 .timeline .between span { color: var(--muted); font-size: var(--t2); white-space: nowrap; }
+.timeline .timeline-track { height: 8px; mask-image: repeating-linear-gradient(90deg, #000 0 calc(100% / 7 - 3px), transparent 0 calc(100% / 7)); }
+.timeline-days { display: grid; grid-template-columns: repeat(7, 1fr); margin-top: 6px; color: var(--muted); font-size: var(--t1); }
 .epoch-metrics { display: flex; flex-wrap: wrap; gap: 14px 36px; margin-top: 20px; }
 .epoch-metrics dt, .account-totals dt { color: var(--muted); font-size: var(--t2); }
-.epoch-metrics dd, .account-totals dd { font-size: var(--t4); font-weight: var(--bold); }
-.epoch-audit .copy-value { align-items: flex-start; }
+.epoch-metrics dd, .account-totals dd { font-size: var(--t5); font-weight: var(--medium); letter-spacing: -.025em; }
+.audit-hash { display: grid; gap: 10px; margin-block: auto; }
+.audit-hash > svg { width: calc(100% - 8px); height: 32px; margin-inline: 4px; transform: skewX(-12deg); fill: var(--accent); }
+.audit-hash .copy-value { justify-content: space-between; color: var(--sub); }
+.audit-hash .mono { max-width: 32ch; }
 .indexer { display: flex; align-items: baseline; gap: 9px; margin-top: auto; color: var(--muted); font-size: var(--t2); }
 .indexer .dot { translate: 0 -1px; }
 
 .points-columns { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); gap: 40px; margin-top: 40px; }
 .board > .between, .lookup > .between { min-height: 36px; margin-bottom: 10px; }
+.points-columns h2 { font-size: var(--t5); letter-spacing: -.025em; }
 .leaderboard { width: 100%; border-collapse: collapse; }
 .leaderboard :is(th, td) { padding: 9px 10px; font-weight: 400; text-align: right; border-bottom: 1px solid var(--line); }
 .leaderboard th { color: var(--muted); font-size: var(--t2); white-space: nowrap; }
@@ -22,6 +28,9 @@
 .leaderboard :is(th, td):nth-child(2) { text-align: left; }
 .leaderboard .badge { margin-left: auto; }
 .leaderboard .copy-value { flex-wrap: nowrap; }
+.leaderboard .rank { display: inline-grid; place-items: center; min-width: 24px; height: 24px; font: var(--medium) var(--t2) var(--mono); }
+.rank[data-rank="1"] { color: var(--accent-ink); background: var(--accent); border-radius: 50%; }
+.rank:is([data-rank="2"], [data-rank="3"]) { color: var(--accent); }
 .empty-list.panel strong { display: block; color: var(--text); }
 .empty-list.panel p { max-width: 44ch; margin: 4px auto 0; }
 .empty-list.panel .text-link { display: inline; margin: 0; text-decoration: underline; }
@@ -38,6 +47,7 @@
 .eligibility .badge { display: inline-flex; }
 .mechanics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 24px 40px; margin-top: 48px; padding-top: 28px; border-top: 1px solid var(--line); }
 .mechanics p { margin-top: 4px; }
+.mechanics h3 { display: flex; gap: 8px; align-items: center; --facet: var(--accent); }
 .points-page > .fine-print { margin-top: 32px; }
 
 @media (max-width: 1020px) {
@@ -47,9 +57,20 @@
 @media (max-width: 790px) {
   .epoch-main, .epoch-audit { padding: 16px; }
   .epoch-main > .between { flex-wrap: wrap; gap: 4px 12px; }
+  .timeline .between { flex-wrap: wrap; gap: 4px 12px; }
+  .timeline strong { font-size: var(--t5); }
   .epoch-metrics { gap: 12px 26px; }
   .points-columns { gap: 32px; margin-top: 28px; }
   .mechanics { grid-template-columns: minmax(0, 1fr); margin-top: 32px; }
   .leaderboard :is(th, td):is(:nth-child(4), :nth-child(5)) { display: none; }
   .leaderboard :is(th, td) { padding-inline: 6px; }
+}
+@media (max-width: 520px) {
+  .epoch-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px 8px; }
+  .epoch-metrics dt { font-size: var(--t1); }
+  .epoch-metrics dd { overflow-wrap: anywhere; }
+}
+@media (max-width: 440px) {
+  .board > .between { flex-wrap: wrap; }
+  .leaderboard .copy-value .mono { font-size: var(--t1); }
 }

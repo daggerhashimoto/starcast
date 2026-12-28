@@ -44,9 +44,9 @@ button:disabled, select:disabled { cursor: not-allowed; opacity: .45; }
 :where(button, a, summary, select, [tabindex="0"]):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 a { text-underline-offset: .22em; text-decoration-thickness: 1px; }
 button svg, a svg, .inline svg, .between svg, .notice svg { flex: none; }
-/* Symbols are plain lines in the color of their words. */
 .sc-icon, .sc-star { display: block; flex: none; }
-.sc-icon { stroke-linejoin: round; stroke-linecap: round; }
+.sc-icon .facet { stroke: var(--facet, currentColor); fill: var(--facet, currentColor); fill-opacity: .22; }
+.sc-icon .facet[data-line] { fill: none; }
 .sc-star { color: var(--accent); }
 .mono, pre, code, kbd { font-family: var(--mono); font-size: .93em; letter-spacing: -.01em; font-variant-ligatures: none; }
 .mono { overflow-wrap: anywhere; }
@@ -54,7 +54,7 @@ button svg, a svg, .inline svg, .between svg, .notice svg { flex: none; }
 .inline, .between, .btn, .icon-btn, .text-link, .badge, .copy-value, .copy-btn, .input-shell { display: inline-flex; align-items: center; gap: 8px; }
 .between { display: flex; justify-content: space-between; }
 .btn, .icon-btn, .text-link, .copy-btn { justify-content: center; font-size: var(--t3); font-weight: var(--medium); line-height: 1.3; }
-.btn { min-height: 40px; padding: 8px 16px; color: var(--text); background: var(--raised); border: 1px solid var(--line); border-radius: var(--r1); white-space: nowrap; }
+.btn { min-height: 40px; padding: 8px 16px; color: var(--text); background: var(--raised); border: 1px solid var(--line-strong); border-radius: var(--r1); white-space: nowrap; }
 .btn:hover:not(:disabled) { background: var(--hover); border-color: var(--line-strong); }
 .btn.primary { color: var(--accent-ink); background: var(--accent); border-color: transparent; }
 .btn.primary:hover:not(:disabled) { background: var(--accent-hover); }
@@ -70,7 +70,7 @@ button svg, a svg, .inline svg, .between svg, .notice svg { flex: none; }
 .warning, .relay-line { color: var(--warning); }
 .truncate { min-width: 0; }
 
-.badge { max-width: 100%; width: fit-content; gap: 5px; padding: 2px 8px; color: var(--sub); font-size: var(--t1); font-weight: var(--medium); line-height: 1.5; background: var(--raised); border-radius: 6px; overflow-wrap: anywhere; }
+.badge { max-width: 100%; width: fit-content; gap: 5px; padding: 2px 8px; color: var(--sub); font-size: var(--t1); font-weight: var(--medium); line-height: 1.5; background: var(--raised); border-radius: 4px; overflow-wrap: anywhere; }
 .badge.secure { color: var(--accent); background: var(--tint); }
 .badge.warning { color: var(--warning); background: var(--warning-bg); }
 /* The free relay: amber where a lock would be green, and never a lock. */
@@ -118,14 +118,32 @@ input[type="search"]::-webkit-search-cancel-button { display: none; }
 .segmented { display: inline-flex; align-items: center; gap: 2px; padding: 3px; background: var(--raised); border-radius: 10px; }
 .segmented :is(button, a) { display: inline-flex; align-items: center; justify-content: center; min-height: 30px; padding: 4px 13px; color: var(--sub); font-size: var(--t2); font-weight: var(--medium); white-space: nowrap; border-radius: 7px; }
 .segmented :is(button, a):hover { color: var(--text); }
-.segmented :is([aria-pressed="true"], [aria-current]) { color: var(--text); background: var(--bg); box-shadow: 0 0 0 1px var(--line); }
+.segmented :is([aria-pressed="true"], [aria-current]) { color: var(--accent); background: var(--bg); box-shadow: 0 0 0 1px var(--line-strong); }
 .pill { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 5px 13px; color: var(--sub); font-size: var(--t2); font-weight: var(--medium); white-space: nowrap; border: 1px solid var(--line); border-radius: 20px; }
 .pill:hover:not(:disabled) { color: var(--text); border-color: var(--line-strong); }
 .pill[aria-pressed="true"] { color: var(--accent); background: var(--tint); border-color: transparent; }
 
 .panel { min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: var(--r2); }
-.bar { display: block; height: 4px; overflow: hidden; background: var(--line); border-radius: 4px; }
-.bar > span { display: block; height: 100%; background: var(--accent); border-radius: 4px; transition: width .5s var(--ease-out); }
+/* Cut the face and its reflection separately so the control, its outline and its menus stay whole. */
+.glass {
+  --cut: 13px;
+  position: relative;
+  isolation: isolate;
+}
+.glass::before, .glass::after {
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  content: "";
+  pointer-events: none;
+  clip-path: polygon(0 var(--cut), var(--cut) 0, 100% 0, 100% calc(100% - var(--cut)), calc(100% - var(--cut)) 100%, 0 100%);
+  background: var(--edge);
+}
+.glass::after { inset: 1px; background: var(--face); }
+.glass:is(:focus-within, :focus-visible)::before { background: var(--edge-lit); }
+
+.bar { display: block; height: 4px; overflow: hidden; background: var(--line); transform: skewX(-25deg); }
+.bar > span { display: block; height: 100%; background: var(--bar); transition: width .5s var(--ease-out); }
 .bar.neutral > span { background: var(--muted); }
 
 input[type="range"] { appearance: none; display: block; width: 100%; height: 24px; padding: 0; background: transparent; cursor: pointer; --track: linear-gradient(var(--accent), var(--accent)) 0 / var(--fill, 0%) 100% no-repeat, var(--line-strong); }
@@ -150,7 +168,19 @@ input[type="range"]:focus-visible { outline: 2px solid var(--accent); outline-of
 .page-scroll { height: 100%; overflow: hidden auto; overscroll-behavior-y: contain; }
 .page { width: min(var(--page-width), 100% - 2 * var(--page-pad)); margin-inline: auto; padding-block: 44px max(72px, env(safe-area-inset-bottom)); overflow-wrap: anywhere; }
 .page-title { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px 24px; margin-bottom: 28px; }
-.page-title p { margin-top: 6px; max-width: 68ch; text-wrap: pretty; }
+.page-title h1, .hero h1 { font-weight: 560; letter-spacing: -.04em; line-height: 1.05; }
+.page-title h1 { font-size: 40px; }
+/* A slanted full stop picks up the angle of the Starcast mark. */
+.page-title h1::after, .hero[data-first="true"] h1::after {
+  content: "";
+  display: inline-block;
+  width: .16em;
+  height: .16em;
+  margin-left: .12em;
+  transform: skewX(-25deg);
+  background: var(--accent);
+}
+.page-title p { margin-top: 10px; max-width: 74ch; font-size: 15px; text-wrap: pretty; }
 .page > .notice { margin-block: 16px; }
 .empty-list { padding: 48px 20px; color: var(--muted); text-align: center; }
 .empty-list .text-link { margin-left: 8px; color: var(--accent); }
@@ -169,6 +199,8 @@ input[type="range"]:focus-visible { outline: 2px solid var(--accent); outline-of
   .input-shell input, .select-shell select { font-size: var(--t4); }
   .page { padding-block: 26px 48px; }
   .page-title { align-items: flex-start; margin-bottom: 20px; }
+  .page-title h1 { font-size: 32px; }
+  .page-title p { font-size: var(--t3); }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition: none !important; scroll-behavior: auto !important; }

@@ -136,15 +136,15 @@ export function Start({ wallet, relay, asked, free, demo, freighter }: StartProp
   return (
     <Quickstart wallet={wallet}>
       <div className="choices" role="group" aria-label="How to start" data-asked={asked}>
-        <button type="button" className="choice" onClick={demo}>
-          <strong>Private</strong>
+        <button type="button" className="choice glass" onClick={demo}>
+          <strong>Private<Icon name="send" size={17} /></strong>
           <span>{step === "error" ? "Try the wallet setup again." : wallet.hasDemoWallet ? "Resume the demo wallet of this browser." :
             "Only the GPU that answers can read it. Sets up a demo wallet with test USDC."}</span>
           <Encryption active />
         </button>
         {guest && (
-          <button type="button" className="choice" onClick={() => free(model)}>
-            <strong>Free</strong>
+          <button type="button" className="choice glass" onClick={() => free(model)}>
+            <strong>Free<Icon name="send" size={17} /></strong>
             <span>{daily(guest)}, no wallet. Starcast’s relay can read them.</span>
             <RelayBadge />
           </button>

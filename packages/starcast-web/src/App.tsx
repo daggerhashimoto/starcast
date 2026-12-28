@@ -12,10 +12,10 @@ import { Icon, Star } from "./components/StarcastIcon.js";
 import { amount } from "./components/format.js";
 
 const views = [
-  { id: "chat", label: "Chat" },
-  { id: "models", label: "Models" },
-  { id: "points", label: "Points" },
-  { id: "connect", label: "Connect & sell" },
+  { id: "chat", label: "Chat", icon: "stream" },
+  { id: "models", label: "Models", icon: "model" },
+  { id: "points", label: "Points", icon: "benchmarks" },
+  { id: "connect", label: "Connect & sell", icon: "orbit" },
 ] as const;
 
 /** Buying and selling share a page, and each has an address of its own. */
@@ -88,23 +88,24 @@ export function App({ onToggleTheme }: { onToggleTheme: () => boolean }) {
     <div className="app">
       <header className="topbar">
         <a className="brand" href="#chat" aria-label="Starcast home">
-          <Star size={20} /><span>Starcast</span><span className="network">Testnet</span>
+          <Star size={24} /><span>Starcast</span><span className="network">Testnet</span>
         </a>
         <nav aria-label="Main">
-          {views.map(({ id, label }) => (
+          {views.map(({ id, label, icon }) => (
             <a href={`#${id}`} key={id} aria-current={view.id === id ? "page" : undefined}>
-              {label}
+              <Icon name={icon} size={16} />{label}
               {id === "chat" && view.id !== "chat" && chat.isStreaming && <span className="dot busy" role="img" aria-label="Replying" />}
             </a>
           ))}
         </nav>
         <div className="top-actions">
-          <button className="icon-btn" type="button" aria-label="Open command palette" title={`Search and commands (${shortcutKeys})`}
+          <button className="icon-btn palette-trigger" type="button" aria-label="Open command palette" title={`Search and commands (${shortcutKeys})`}
             aria-haspopup="dialog" aria-keyshortcuts="Meta+K Control+K" onClick={() => setDrawer("palette")}>
-            <Icon name="search" size={17} />
+            <Icon name="search" size={17} /><kbd>{shortcutKeys}</kbd>
           </button>
           <Settings chat={chat} light={light} toggleTheme={toggleTheme} />
           <button className="btn sc-wallet" type="button" onClick={openVault} aria-haspopup="dialog" title="Wallet">
+            <Icon name="wallet" size={16} />
             <span>{wallet.isConnecting ? "Connecting…" : wallet.active ? vault.availableUsdc === null ? "Wallet" : `${amount(vault.availableUsdc)} USDC` : "Connect"}</span>
           </button>
         </div>
