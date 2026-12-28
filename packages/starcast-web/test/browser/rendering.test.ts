@@ -8,7 +8,7 @@ import { hasExcessiveBidi, hasRiskyRun } from "../../src/components/PlainText.js
 import { needsPlainText } from "../../src/components/markdownGuard.js";
 import { remarkGuardAst, serializeMarkdown } from "../../src/components/markdownTree.js";
 import { ZERO_USAGE } from "../../src/lib/metering.js";
-import { button, context, forgive, net, openPage, origin, receipts, send, startDemo, walletButton } from "./harness.js";
+import { button, choice, closeSettings, context, forgive, net, openPage, openSettings, origin, receipts, send, startDemo, walletButton } from "./harness.js";
 
 const workerUrl = /\/assets\/markdownWorker-[^/]+\.js$/;
 const highlightUrl = /\/assets\/highlightWorker-[^/]+\.js$/;
@@ -369,7 +369,7 @@ describe("reply rendering", () => {
       assert.equal(await reply.locator('.plain-text[dir="auto"]').textContent(), text);
       await page.getByLabel("Message", { exact: true }).fill("Still responsive");
       assert.ok(performance.now() - start < 2_000, `Example ${i + 1} took at least 2s`);
-      await reply.getByText("E2EE", { exact: true }).waitFor();
+      await reply.getByRole("img", { name: "End-to-end encrypted", exact: true }).waitFor();
       assert.equal(markdownRequests, 0);
     }
     const start = performance.now();
@@ -607,7 +607,7 @@ describe("reply rendering", () => {
       });
     });
     await page.goto(origin);
-    await button(page, "Start Private Chat in 10s").waitFor();
+    await choice(page, "Private").waitFor();
     const policy = await page.locator('meta[http-equiv="Content-Security-Policy"]').getAttribute("content");
     assert.match(policy!, /(^|; )script-src 'self';/);
     assert.ok(scripts.length > 0);
@@ -1022,17 +1022,20 @@ describe("reply rendering", () => {
   test("the root fallback explains Freighter recovery and reloads in either theme", async () => {
     const page = await openPage();
     for (const theme of ["dark", "light"]) {
-      if (theme === "light") await button(page, "Switch to light theme").click();
+      if (theme === "light") {
+        await (await openSettings(page)).getByRole("switch", { name: "Light theme", checked: false }).click();
+        await closeSettings(page);
+      }
       // Fail a drawer layout effect outside the message boundaries, for this document only.
       await page.evaluate(() => {
         HTMLDialogElement.prototype.showModal = () => { throw new Error("Test drawer failure"); };
       });
       await walletButton(page).click();
       const alert = page.getByRole("alert");
-      await alert.getByText(/Reloading clears Freighter’s in-memory session key.*Reclaim Channel.*waiting period/).waitFor();
+      await alert.getByText(/Reloading clears Freighter’s in-memory session key.*Reclaim channel.*waiting period/).waitFor();
       assert.equal(await page.locator("html").getAttribute("data-theme"), theme);
       await button(alert, "Reload page").click();
-      await button(page, "Start Private Chat in 10s").waitFor();
+      await choice(page, "Private").waitFor();
     }
     forgive(/Test drawer failure/);
   });

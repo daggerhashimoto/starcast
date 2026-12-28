@@ -8,7 +8,10 @@ import { makePdf } from "../pdf.js";
 import { RELAY_MODEL } from "../relay.js";
 import { MODEL, offering } from "../support.js";
 import { config } from "../testnet.js";
-import { button, everythingStored, forgive, misfits, net, openPage, origin, receipts, say, send, startDemo } from "./harness.js";
+import {
+  button, choice, closeSettings, everythingStored, forgive, misfits, net, openPage, openSettings, origin, receipts, receiptsButton, say, send, startDemo,
+  walletButton,
+} from "./harness.js";
 
 const LABEL = "Free · Relay (not E2EE)";
 const PAUSED = "Web search paused while files are attached so file contents aren’t sent to search";
@@ -24,7 +27,7 @@ const textFile = (name: string, text: string) => ({ name, mimeType: "text/plain"
 const pdfFile = (name: string, options: Parameters<typeof makePdf>[0]) => ({ name, mimeType: "application/pdf", buffer: makePdf(options) });
 
 async function startFree(page: Page) {
-  await page.getByRole("button", { name: /^Chat free right away/ }).click();
+  await choice(page, "Free").click();
   await composer(page).getByText(LABEL, { exact: true }).waitFor();
 }
 
@@ -41,7 +44,7 @@ async function assertNotCalledEncrypted(scope: Locator) {
     ...[...element.querySelectorAll("[title], [aria-label]")].flatMap(({ title, ariaLabel }: Element & { title?: string }) => [title, ariaLabel]),
   ].join("\n"));
   assert.doesNotMatch(words, ENCRYPTED);
-  assert.equal(await scope.locator(".badge.secure, .positive .sc-icon").count(), 0);
+  assert.equal(await scope.locator(".badge.secure, .seal, .positive .sc-icon").count(), 0);
 }
 
 describe("the free relay", () => {
@@ -52,21 +55,26 @@ describe("the free relay", () => {
     const scripts: string[] = [];
     page.on("request", request => scripts.push(request.url()));
     // The way with a wallet stays the first one.
-    await button(page, "Start Private Chat in 10s").waitFor();
+    await choice(page, "Free").waitFor();
+    assert.match(await page.getByRole("group", { name: "How to start" }).getByRole("button").first().innerText(), /^Private/);
     await startFree(page);
     await page.getByText("25/25 free replies left", { exact: true }).waitFor();
     const reply = await say(page, "Hello relay");
     await page.getByText("24/25 free replies left", { exact: true }).waitFor();
 
-    await page.locator(".live-strip").getByText(LABEL, { exact: true }).waitFor();
+    await page.locator(".chat-head").getByText(LABEL, { exact: true }).waitFor();
     await reply.locator(".relay-pill").getByText(LABEL, { exact: true }).waitFor();
     await composer(page).getByText(LABEL, { exact: true }).waitFor();
-    await page.getByRole("switch", { name: "Require E2EE", checked: true }).waitFor();
     await assertNotCalledEncrypted(page.locator("#root"));
+    const settings = await openSettings(page);
+    await settings.getByRole("switch", { name: "Require encryption", checked: true }).waitFor();
+    await settings.getByText("For paid GPUs only. It doesn’t cover the free relay.", { exact: true }).waitFor();
+    await assertNotCalledEncrypted(settings);
+    await closeSettings(page);
 
     await button(reply, "Inspect free reply").click();
     const drawer = receipts(page);
-    await drawer.getByText("Not end-to-end encrypted", { exact: true }).waitFor();
+    await drawer.getByText(/^Not end-to-end encrypted\. Starcast’s relay reads/).waitFor();
     await drawer.getByText(/^Nothing was paid, so there is no signed receipt/).waitFor();
     await drawer.getByText("Free replies open no channel, so there is nothing to settle.", { exact: true }).waitFor();
     assert.equal(await drawer.getByText(LABEL, { exact: true }).count(), 1);
@@ -85,17 +93,27 @@ describe("the free relay", () => {
     net.addSeller();
     net.relay.isOn = true;
     const page = await openPage();
-    await page.getByRole("button", { name: /^Chat free right away/ }).waitFor();
+    await choice(page, "Free").waitFor();
 
     await page.getByTitle("Choose model").click();
     const paid = picker(page).getByRole("group", { name: "Paid · E2EE", exact: true });
-    await paid.locator(".badge.secure").getByText("E2EE", { exact: true }).waitFor();
+    await paid.getByText("Only the GPU reads it", { exact: true }).waitFor();
     const free = picker(page).getByRole("group", { name: LABEL, exact: true });
     const row = free.getByRole("button", { name: new RegExp(`^${RELAY_MODEL}`) });
     await row.getByText("25 free replies a day", { exact: true }).waitFor();
     await row.getByText("up to 2,048 tokens each", { exact: true }).waitFor();
-    await row.getByText(LABEL, { exact: true }).waitFor();
     await assertNotCalledEncrypted(free);
+    // The label of the group stays in sight, also while the last of its models is the only one that shows.
+    await page.setViewportSize({ width: 1280, height: 420 });
+    // The menu moves a moment after the window does.
+    await page.waitForFunction(([label, last]) => {
+      last!.scrollIntoView({ block: "end" });
+      return [label!, last!].every(element => {
+        const { left, top, height } = element.getBoundingClientRect();
+        return element.contains(document.elementFromPoint(left + 12, top + height / 2));
+      });
+    }, [await free.getByText(LABEL, { exact: true }).elementHandle(), await free.getByRole("button").last().elementHandle()] as const);
+    await page.setViewportSize({ width: 1280, height: 720 });
     await picker(page).getByLabel("Search models").fill("llama");
     assert.equal(await paid.count(), 0);
     await page.keyboard.press("ArrowDown");
@@ -119,12 +137,12 @@ describe("the free relay", () => {
     await section.getByText(LABEL, { exact: true }).waitFor();
     assert.equal(await section.getByRole("listitem").count(), 2);
     await assertNotCalledEncrypted(section);
-    await button(page, "E2EE").click();
+    await button(page, "Encrypted").click();
     await section.waitFor({ state: "detached" });
-    await button(page, "E2EE").click();
+    await button(page, "Encrypted").click();
     await button(page, "Free").click();
     await section.waitFor();
-    assert.equal(await button(page, "Chat on this GPU").count(), 0);
+    assert.equal(await page.getByRole("button", { name: /^Chat with/ }).count(), 0);
     await button(section, `Chat free with ${RELAY_MODEL}`).click();
     await message(page).waitFor();
     await page.getByTitle("Choose model").getByText(RELAY_MODEL, { exact: true }).waitFor();
@@ -144,33 +162,30 @@ describe("the free relay", () => {
     assert.equal(net.relay.requests.length, 1);
     assert.doesNotMatch(JSON.stringify(net.relay.requests), /private plan/i);
     // Each reply keeps the seal that it came with.
-    assert.equal(await page.locator(".receipt-pill .badge.secure").count(), 1);
+    assert.equal(await page.locator(".receipt-pill .seal").count(), 1);
     assert.equal(await page.locator(".receipt-pill .badge.relay").count(), 1);
 
     // With a wallet connected, nothing around the chat wears a seal either.
     assert.equal(await page.locator("header .positive .sc-icon, header .sc-icon.positive").count(), 0);
     await assertNotCalledEncrypted(page.locator(".desktop-rail"));
-    await button(page, "Collapse sidebar").click();
-    await assertNotCalledEncrypted(page.locator(".desktop-rail"));
-    await page.getByTitle("Require E2EE: on. Paid GPUs only, not relay", { exact: true }).waitFor();
-    await button(page, "Expand sidebar").click();
+    await assertNotCalledEncrypted(page.locator(".chat-head"));
     await page.keyboard.press("ControlOrMeta+k");
-    const command = page.getByRole("option", { name: /^Toggle Require E2EE/ });
+    const command = page.getByRole("option", { name: /^Require encryption/ });
     await command.getByText("On, paid GPUs only", { exact: true }).waitFor();
     await assertNotCalledEncrypted(command);
     await page.keyboard.press("Escape");
     await page.setViewportSize({ width: 390, height: 844 });
     await button(page, "Open chat history").click();
-    await assertNotCalledEncrypted(page.getByRole("dialog", { name: "Chat history" }));
+    await assertNotCalledEncrypted(page.getByRole("dialog", { name: "Chats", exact: true }));
     await page.keyboard.press("Escape");
     await page.setViewportSize({ width: 1440, height: 900 });
 
     // The last reply was free, and the channel of the one before can still be settled.
-    await button(page, "Receipts & Channels").click();
+    await receiptsButton(page).click();
     const drawer = receipts(page);
-    await drawer.getByText("Not end-to-end encrypted", { exact: true }).waitFor();
-    await drawer.locator(".lifecycle .current").getByText("Off-Chain Metered Vouchers", { exact: true }).waitFor();
-    await button(drawer, "Settle Channel").click();
+    await drawer.getByText(/^Not end-to-end encrypted\. Starcast’s relay reads/).waitFor();
+    await drawer.locator(".lifecycle .current").getByText("Paying per reply", { exact: true }).waitFor();
+    await button(drawer, "Settle channels").click();
     await drawer.getByRole("list", { name: "Settled" }).getByText(/^Settled · 0\.\d+ USDC$/).waitFor();
     await drawer.locator(".lifecycle .done").nth(2).waitFor();
     await page.keyboard.press("Escape");
@@ -197,9 +212,9 @@ describe("the free relay", () => {
     assert.ok(await button(page, "Send").isDisabled());
 
     await button(page, "Connect").click();
-    const vault = page.getByRole("dialog", { name: "Vault & Wallet" });
-    await button(vault, "Start Private Chat in 10s").click();
-    await page.getByTitle("Vault & Wallet", { exact: true }).getByText("0.20 USDC", { exact: true }).waitFor();
+    const vault = page.getByRole("dialog", { name: "Wallet", exact: true });
+    await button(vault, "Create a demo wallet").click();
+    await walletButton(page).getByText("0.20 USDC", { exact: true }).waitFor();
     await page.keyboard.press("Escape");
     await vault.waitFor({ state: "detached" });
     // A wallet alone changes nothing: the relay would learn its key.
@@ -238,7 +253,8 @@ test("a seller without encryption gets nothing that was encrypted, and each plac
   await startDemo(page);
   await say(page, "My private plan");
   const HANDOFF = "This seller is not encrypted. Earlier encrypted messages stay out.";
-  await page.getByRole("switch", { name: "Require E2EE", checked: true }).click();
+  await (await openSettings(page)).getByRole("switch", { name: "Require encryption", checked: true }).click();
+  await closeSettings(page);
   await page.getByTitle("Choose model").click();
   await picker(page).getByText("Encrypted ones stay out of plaintext sellers.", { exact: false }).waitFor();
   await page.keyboard.press("Escape");
@@ -313,7 +329,7 @@ describe("web search", () => {
     const activity = page.locator(".search-activity");
     const next = () => page.evaluate(() => window.dispatchEvent(new Event("next-frame")));
     await activity.getByText("Planning the search", { exact: true }).waitFor();
-    await page.locator(".live-strip").getByText(LABEL, { exact: true }).waitFor();
+    await page.locator(".chat-head").getByText(LABEL, { exact: true }).waitFor();
     await next();
     await activity.getByText("Searching the web", { exact: true }).waitFor();
     await activity.getByText("“gaussian integral”", { exact: true }).waitFor();
@@ -386,7 +402,7 @@ describe("files", () => {
     const sent = page.locator(".user-turn");
     assert.deepEqual(await sent.locator(".file-name").allInnerTexts(), ["margins.csv", "report.pdf"]);
     assert.equal(await sent.locator(".user-text").innerText(), "Do they agree?");
-    await page.locator(".receipt-pill .badge.secure").waitFor();
+    await page.locator(".receipt-pill .seal").waitFor();
     const prompt = seller.model.prompts.at(-1)!;
     assert.match(prompt, /^Do they agree\?\n\n--- Attached file: margins\.csv ---\nquarter,margin\nQ3,0\.61\n/);
     assert.match(prompt, /--- Attached file: report\.pdf \(2 pages\) ---[^]*Gross margin was 61 percent[^]*Outlook is flat/);
@@ -442,7 +458,8 @@ describe("files", () => {
     await page.reload();
     await page.locator(".threads button").first().click();
     assert.deepEqual(await sent.locator(".file-blank").allInnerTexts(), notes);
-    const [download] = await Promise.all([page.waitForEvent("download"), button(page, "Export chats").click()]);
+    const settings = await openSettings(page);
+    const [download] = await Promise.all([page.waitForEvent("download"), button(settings, "Export chats").click()]);
     const { chats } = JSON.parse(await readFile(await download.path(), "utf8")) as { chats: { messages: { attachments?: { blank_pages?: number[] }[] }[] }[] };
     assert.deepEqual(chats[0]!.messages[0]!.attachments!.map(file => file.blank_pages), [[2], undefined, [2, 4]]);
   });
@@ -554,10 +571,13 @@ describe("chat history", () => {
     net.addSeller();
     net.relay.isOn = true;
     const page = await openPage();
-    const keeps = (checked: boolean) => page.getByRole("switch", { name: "Save chat history in this browser", checked });
+    const keeps = (checked: boolean) => page.getByRole("switch", { name: "Save chat history", checked });
+    await choice(page, "Private").waitFor();
+    assert.equal(await page.getByRole("dialog").count(), 0);
+    await openSettings(page);
     await keeps(true).waitFor();
     assert.ok(await button(page, "Export chats").isDisabled());
-    assert.equal(await page.getByRole("dialog").count(), 0);
+    await closeSettings(page);
     await startDemo(page);
     await say(page, "Paid words");
     await button(page, "New chat").first().click();
@@ -568,6 +588,7 @@ describe("chat history", () => {
     await threads.nth(1).waitFor();
     await page.locator(".threads").getByText("Free relay", { exact: true }).waitFor();
 
+    await openSettings(page);
     const [download] = await Promise.all([page.waitForEvent("download"), button(page, "Export chats").click()]);
     assert.match(download.suggestedFilename(), /^starcast-chats-\d{4}-\d\d-\d\d\.json$/);
     const text = await readFile(await download.path(), "utf8");
@@ -585,7 +606,9 @@ describe("chat history", () => {
     assert.doesNotMatch(await everythingStored(page), /enc\.chat\.v1|(Paid|Free) words/);
     assert.equal(await threads.count(), 2);
     await page.reload();
+    await openSettings(page);
     await keeps(false).waitFor();
+    await closeSettings(page);
     await page.getByText("Your conversations will", { exact: false }).waitFor();
     assert.equal(await threads.count(), 0);
   });
@@ -595,7 +618,7 @@ test("the message box fits a relay chat with everything on, at each size", async
   net.addSeller();
   net.relay.isOn = true;
   const page = await openPage();
-  await page.getByRole("button", { name: /^Chat free right away/ }).waitFor();
+  await choice(page, "Free").waitFor();
   const sizes = [[1680, 930], [1440, 900], [1280, 720], [1024, 768], [820, 1180], [390, 844], [360, 740], [320, 568]] as const;
   for (const [width, height] of sizes) {
     await page.setViewportSize({ width, height });

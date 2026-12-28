@@ -7,19 +7,22 @@ import { Models } from "./components/Models.js";
 import { Points } from "./components/Points.js";
 import { Receipts } from "./components/Receipts.js";
 import { Vault } from "./components/Vault.js";
+import { Settings } from "./components/Settings.js";
 import { Icon, Star } from "./components/StarcastIcon.js";
-import { fleetStats } from "./components/fleet.js";
-import { amount, plural } from "./components/format.js";
+import { amount } from "./components/format.js";
 
 const views = [
-  { id: "chat", label: "Chat", icon: "stream" },
-  { id: "models", label: "Models", icon: "model" },
-  { id: "points", label: "Points", icon: "benchmarks" },
-  { id: "connect", label: "Connect & Sell", icon: "orbit" },
+  { id: "chat", label: "Chat" },
+  { id: "models", label: "Models" },
+  { id: "points", label: "Points" },
+  { id: "connect", label: "Connect & sell" },
 ] as const;
 
+/** Buying and selling share a page, and each has an address of its own. */
+const isSelling = () => location.hash === "#sell";
+
 function currentView() {
-  return views.find(({ id }) => location.hash === `#${id}`) ?? views[0];
+  return views.find(({ id }) => location.hash === `#${id}`) ?? (isSelling() ? views[3] : views[0]);
 }
 
 export function App({ onToggleTheme }: { onToggleTheme: () => boolean }) {
@@ -31,6 +34,7 @@ export function App({ onToggleTheme }: { onToggleTheme: () => boolean }) {
   const points = usePoints();
   const telemetry = useMemo(() => new Map(directory.telemetry.map(t => [t.id, t])), [directory.telemetry]);
   const [view, setView] = useState(currentView);
+  const [selling, setSelling] = useState(isSelling);
   const [drawer, setDrawer] = useState<"vault" | "receipts" | "palette" | null>(null);
   const [receiptId, setReceiptId] = useState<string>();
   const [light, setLight] = useState(document.documentElement.dataset.theme === "light");
@@ -39,6 +43,7 @@ export function App({ onToggleTheme }: { onToggleTheme: () => boolean }) {
   useEffect(() => {
     const navigate = () => {
       setView(currentView());
+      setSelling(isSelling());
       // The palette closes itself. This event comes late, when it can already be open again.
       setDrawer(open => open === "palette" ? open : null);
     };
@@ -79,44 +84,28 @@ export function App({ onToggleTheme }: { onToggleTheme: () => boolean }) {
   }
 
   const toggleTheme = () => setLight(onToggleTheme());
-  const themeLabel = `Switch to ${light ? "dark" : "light"} theme`;
-  const fleet = fleetStats(directory.offerings);
   return (
     <div className="app">
       <header className="topbar">
         <a className="brand" href="#chat" aria-label="Starcast home">
-          <Star size={25} /><span>Starcast</span><span className="network">TESTNET</span>
+          <Star size={20} /><span>Starcast</span><span className="network">Testnet</span>
         </a>
         <nav aria-label="Main">
-          {views.map(({ id, label, icon }) => (
+          {views.map(({ id, label }) => (
             <a href={`#${id}`} key={id} aria-current={view.id === id ? "page" : undefined}>
-              <Icon name={icon} size={16} />{label}
-              {id === "chat" && chat.isStreaming && <span className="dot live" role="img" aria-label="Streaming" />}
+              {label}
+              {id === "chat" && view.id !== "chat" && chat.isStreaming && <span className="dot busy" role="img" aria-label="Replying" />}
             </a>
           ))}
         </nav>
         <div className="top-actions">
-          <a className="pulse" href="#models" title="Verified listings in the directory">
-            <span className={`dot ${fleet.sellers ? "live" : "off"}`} />
-            {fleet.sellers ? (
-              <><span>{plural(fleet.sellers, "GPU")} online</span>
-                <span className="pulse-cover">{fleet.encrypted}/{fleet.models} encrypted</span></>
-            ) : <span>{directory.loading ? "Checking network" : "No GPUs online"}</span>}
-          </a>
-          <button className="palette-trigger" type="button" aria-label="Open command palette" aria-haspopup="dialog"
-            aria-keyshortcuts="Meta+K Control+K" onClick={() => setDrawer("palette")}>
-            <Icon name="search" size={15} /><kbd>{shortcutKeys}</kbd>
+          <button className="icon-btn" type="button" aria-label="Open command palette" title={`Search and commands (${shortcutKeys})`}
+            aria-haspopup="dialog" aria-keyshortcuts="Meta+K Control+K" onClick={() => setDrawer("palette")}>
+            <Icon name="search" size={17} />
           </button>
-          <button className="icon-btn" type="button" aria-label={themeLabel} title={themeLabel} onClick={toggleTheme}>
-            <Icon name={light ? "night" : "day"} size={17} />
-          </button>
-          <button className="btn secondary sc-wallet" type="button" onClick={openVault} aria-haspopup="dialog"
-            title="Vault & Wallet">
-            {wallet.active && vault.activeChannels > 0 ? <span className="dot" /> : <Icon name="wallet" size={16} />}
-            {wallet.isConnecting ? "Connecting…" : wallet.active ? (
-              <><span className="mono">{amount(vault.availableUsdc)} USDC</span>
-                {chat.e2eeActive && <Icon name="guard" size={14} className="positive" label="E2EE" />}</>
-            ) : "Connect"}
+          <Settings chat={chat} light={light} toggleTheme={toggleTheme} />
+          <button className="btn sc-wallet" type="button" onClick={openVault} aria-haspopup="dialog" title="Wallet">
+            <span>{wallet.isConnecting ? "Connecting…" : wallet.active ? vault.availableUsdc === null ? "Wallet" : `${amount(vault.availableUsdc)} USDC` : "Connect"}</span>
           </button>
         </div>
       </header>
@@ -124,9 +113,9 @@ export function App({ onToggleTheme }: { onToggleTheme: () => boolean }) {
         <Chat visible={view.id === "chat"} covered={drawer !== null} chat={chat} wallet={wallet} vault={vault}
           relay={relay} directory={directory} telemetry={telemetry} openVault={openVault} openReceipts={openReceipts} />
         {view.id === "models" && <Models relay={relay} directory={directory} telemetry={telemetry}
-          balance={wallet.active ? vault.availableUsdc : null} selected={chat.relayModel?.id ?? chat.selectedOffering?.id} startChat={startChat} />}
+          selected={chat.relayModel?.id ?? chat.selectedOffering?.id} startChat={startChat} />}
         <Points visible={view.id === "points"} points={points} address={wallet.address} />
-        {view.id === "connect" && <Connect directory={directory} points={points} selected={chat.selectedOffering} />}
+        {view.id === "connect" && <Connect selling={selling} directory={directory} points={points} selected={chat.selectedOffering} />}
       </main>
       {drawer === "palette" && (
         <CommandPalette chat={chat} relay={relay} directory={directory} light={light}

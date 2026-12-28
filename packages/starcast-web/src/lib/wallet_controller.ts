@@ -53,7 +53,7 @@ export interface WalletControllerOptions {
 }
 
 /** `unfinished` or `ready` while the demo wallet is connected, so that a page load connects it again. */
-const DEMO_STATE_ITEM = "starcast.v2.demo_state";
+export const DEMO_STATE_ITEM = "starcast.v2.demo_state";
 
 const DISCONNECTED = {
   mode: "none",

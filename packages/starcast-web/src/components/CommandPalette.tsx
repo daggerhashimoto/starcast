@@ -10,7 +10,7 @@ import { Encryption, RelayBadge, useModal } from "./ui.js";
 
 interface Command {
   id: string;
-  group: "Switch Model" | "Navigate" | "Actions";
+  group: "Switch model" | "Go to" | "Actions";
   label: string;
   /** Also found by these. */
   keywords?: string;
@@ -23,7 +23,7 @@ interface Command {
   run: () => void | Promise<string>;
 }
 
-const groups = ["Switch Model", "Navigate", "Actions"] as const;
+const groups = ["Switch model", "Go to", "Actions"] as const;
 
 export const shortcutKeys = /Mac|iPhone|iPad/.test(navigator.userAgent) ? "⌘K" : "Ctrl K";
 
@@ -33,7 +33,7 @@ interface CommandPaletteProps {
   directory: DirectoryHook;
   light: boolean;
   onClose: () => void;
-  navigate: (view: "chat" | "models" | "points" | "connect") => void;
+  navigate: (view: "chat" | "models" | "points" | "connect" | "sell") => void;
   openVault: () => void;
   openReceipts: () => void;
   toggleTheme: () => void;
@@ -52,7 +52,7 @@ export function CommandPalette({
   const commands: Command[] = [
     ...directory.offerings.filter(item => item.isReachable).map((item): Command => ({
       id: `model:${item.id}`,
-      group: "Switch Model",
+      group: "Switch model",
       label: item.offering.service_id,
       keywords: `${item.offering.aliases.join(" ")} ${gpuName(item)} ${gpuSpecs(item)} ${isTee(item) ? "tee" : ""}`,
       icon: "model",
@@ -71,7 +71,7 @@ export function CommandPalette({
       const allowance = relay.allowance(model);
       return {
         id: `model:${model.id}`,
-        group: "Switch Model",
+        group: "Switch model",
         label: model.name,
         keywords: `${model.model} free relay no wallet ${model.canSearch ? "web search" : ""}`,
         icon: "relay",
@@ -86,27 +86,28 @@ export function CommandPalette({
         run: () => { chat.selectModel(model.id); navigate("chat"); },
       };
     }),
-    { id: "chat", group: "Navigate", label: "Chat", icon: "stream", run: () => navigate("chat") },
-    { id: "models", group: "Navigate", label: "Models Observatory", keywords: "gpu sellers prices", icon: "model", run: () => navigate("models") },
-    { id: "points", group: "Navigate", label: "Points Explorer", keywords: "leaderboard epoch", icon: "benchmarks", run: () => navigate("points") },
-    { id: "connect", group: "Navigate", label: "Connect & Sell", keywords: "cursor codex claude sdk gpu earnings", icon: "orbit", run: () => navigate("connect") },
-    { id: "new", group: "Actions", label: "New Chat", icon: "compose", run: () => { chat.newChat(); navigate("chat"); } },
-    { id: "vault", group: "Actions", label: "Open Vault & Wallet", keywords: "deposit withdraw balance usdc", icon: "wallet", run: openVault },
-    { id: "receipts", group: "Actions", label: "Open Receipts & Settlement", keywords: "channels settle reclaim", icon: "voucher", run: openReceipts },
+    { id: "chat", group: "Go to", label: "Chat", icon: "stream", run: () => navigate("chat") },
+    { id: "models", group: "Go to", label: "Models", keywords: "gpu sellers prices", icon: "model", run: () => navigate("models") },
+    { id: "points", group: "Go to", label: "Points", keywords: "leaderboard epoch", icon: "benchmarks", run: () => navigate("points") },
+    { id: "connect", group: "Go to", label: "Connect your tools", keywords: "cursor codex claude sdk proxy", icon: "commands", run: () => navigate("connect") },
+    { id: "sell", group: "Go to", label: "Sell your GPU", keywords: "seller node earnings", icon: "orbit", run: () => navigate("sell") },
+    { id: "new", group: "Actions", label: "New chat", icon: "compose", run: () => { chat.newChat(); navigate("chat"); } },
+    { id: "vault", group: "Actions", label: "Open wallet", keywords: "vault deposit withdraw balance usdc", icon: "wallet", run: openVault },
+    { id: "receipts", group: "Actions", label: "Open receipts", keywords: "channels settle reclaim", icon: "voucher", run: openReceipts },
     {
-      id: "theme", group: "Actions", label: "Toggle Dark/Light Theme", icon: light ? "night" : "day",
-      detail: light ? "Light" : "Dark", run: toggleTheme,
+      id: "theme", group: "Actions", label: light ? "Use the dark theme" : "Use the light theme", keywords: "toggle",
+      icon: light ? "night" : "day", run: toggleTheme,
     },
     {
-      id: "e2ee", group: "Actions", label: "Toggle Require E2EE", keywords: "encryption private plaintext",
+      id: "e2ee", group: "Actions", label: "Require encryption", keywords: "toggle e2ee private plaintext",
       icon: chat.requireE2ee ? "guard" : "exposed", detail: `${chat.requireE2ee ? "On" : "Off"}${chat.usesRelay ? ", paid GPUs only" : ""}`,
       run: () => chat.setRequireE2ee(!chat.requireE2ee),
     },
     {
-      id: "proxy", group: "Actions", label: "Copy Local E2EE Proxy Command", keywords: "cli terminal agent", icon: "commands",
+      id: "proxy", group: "Actions", label: "Copy the proxy command", keywords: "cli terminal agent", icon: "commands",
       run: () => navigator.clipboard.writeText(START_PROXY).then(
-        () => "Proxy command copied. Build the CLI first, as shown in Connect & Sell.",
-        () => "Clipboard access is blocked. You can find the command in Connect & Sell.",
+        () => "Copied. Build the CLI first, as shown in Connect & sell.",
+        () => "Clipboard access is blocked. You can find the command in Connect & sell.",
       ),
     },
   ];
@@ -122,6 +123,7 @@ export function CommandPalette({
     .map(({ group, found }) => ({ group, commands: found.map(({ command }) => command) }));
   const flat = shown.flatMap(({ commands: some }) => some);
   const current = flat[Math.min(active, flat.length - 1)];
+  const handoff = current && !current.isCurrent && chat.messages.length > 0 ? current.handoff : undefined;
   const optionId = (command: Command) => `${listId}-${flat.indexOf(command)}`;
 
   useEffect(() => {
@@ -175,10 +177,10 @@ export function CommandPalette({
           ))}
         </div>
         {flat.length === 0 && <p className="palette-empty">Nothing matches “{query}”.</p>}
-        <div className="palette-foot">
+        {/* Always there for screen readers, which only read out what changes in it. */}
+        <div className={status || handoff ? "palette-foot" : "sr-only"}>
           <span role="status">{status}</span>
-          {!status && current?.handoff && !current.isCurrent && chat.messages.length > 0 && <span>{current.handoff}</span>}
-          {!status && <span aria-hidden="true" className="palette-keys"><kbd>↑</kbd><kbd>↓</kbd> to move <kbd>Enter</kbd> to run</span>}
+          {!status && handoff && <span>{handoff}</span>}
         </div>
       </div>
     </dialog>

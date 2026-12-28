@@ -82,8 +82,25 @@ export async function openPage(): Promise<Page> {
 }
 
 export const button = (scope: Page | Locator, name: string) => scope.getByRole("button", { name, exact: true });
-export const walletButton = (page: Page) => page.getByTitle("Vault & Wallet", { exact: true });
-export const receipts = (page: Page) => page.getByRole("dialog", { name: "Receipts & Channels" });
+export const walletButton = (page: Page) => page.getByTitle("Wallet", { exact: true });
+export const receipts = (page: Page) => page.getByRole("dialog", { name: "Receipts", exact: true });
+/** In the head of a chat. It shows what the chat has cost, once it has cost something. */
+export const receiptsButton = (page: Page) => page.locator(".chat-head").getByRole("button", { name: /Receipts$/ });
+/** The two ways to start without a wallet. */
+export const choice = (page: Page, way: "Free" | "Private") =>
+  page.getByRole("group", { name: "How to start" }).getByRole("button", { name: new RegExp(`^${way}`) });
+
+export async function openSettings(page: Page) {
+  await button(page, "Settings").click();
+  const menu = page.getByRole("dialog", { name: "Settings" });
+  await menu.waitFor();
+  return menu;
+}
+
+export async function closeSettings(page: Page) {
+  await page.keyboard.press("Escape");
+  await page.getByRole("dialog", { name: "Settings" }).waitFor({ state: "detached" });
+}
 
 export function field(drawer: Locator, label: string) {
   return drawer.locator("dl > div").filter({ has: drawer.page().getByText(label, { exact: true }) }).locator("dd");
@@ -91,7 +108,7 @@ export function field(drawer: Locator, label: string) {
 
 export async function openVault(page: Page) {
   await walletButton(page).click();
-  const drawer = page.getByRole("dialog", { name: "Vault & Wallet" });
+  const drawer = page.getByRole("dialog", { name: "Wallet", exact: true });
   await drawer.waitFor();
   return drawer;
 }
@@ -104,9 +121,9 @@ export async function walletAddress(drawer: Locator) {
 }
 
 export async function startDemo(page: Page) {
-  await button(page, "Start Private Chat in 10s").click();
+  await choice(page, "Private").click();
   await walletButton(page).getByText("0.20 USDC", { exact: true }).waitFor();
-  await page.getByRole("region", { name: "Wallet", exact: true }).waitFor({ state: "detached" });
+  await page.getByRole("region", { name: "Wallet setup" }).waitFor({ state: "detached" });
 }
 
 export async function send(page: Page, text: string) {

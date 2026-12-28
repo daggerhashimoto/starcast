@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { MODEL } from "../support.js";
 import { TOP_BUYER, TOP_SELLER } from "../testnet.js";
-import { button, context, forgive, net, openPage, origin } from "./harness.js";
+import { button, choice, closeSettings, context, forgive, net, openPage, openSettings, origin } from "./harness.js";
 
 describe("the page", () => {
   test("mounts, shows verified offers and points, and loads no Stellar code for that", async () => {
@@ -15,21 +15,26 @@ describe("the page", () => {
       if (response.url().endsWith(".js")) scripts.push(response.text());
     });
     await page.goto(origin);
-    await page.getByText("Encryption active", { exact: true }).waitFor();
-    await page.getByRole("switch", { name: "Require E2EE", checked: true }).waitFor();
-    await button(page, "Start Private Chat in 10s").waitFor();
+    await page.getByTitle("Choose model").getByText(MODEL, { exact: true }).waitFor();
+    await (await openSettings(page)).getByRole("switch", { name: "Require encryption", checked: true }).waitFor();
+    await closeSettings(page);
+    await choice(page, "Private").waitFor();
+    // Sending asks for the choice, keeps the words, and sends nothing to anybody.
     await page.getByLabel("Message", { exact: true }).fill("No wallet");
-    assert.ok(await button(page, "Send").isDisabled());
+    await button(page, "Send").click();
+    await page.getByRole("alert").getByText("Choose how to send it", { exact: true }).waitFor();
+    assert.equal(await page.getByLabel("Message", { exact: true }).inputValue(), "No wallet");
+    assert.equal(seller.requests.length, 0);
+    assert.deepEqual(net.writes, []);
 
     await page.getByTitle("Choose model").click();
     const picker = page.getByRole("dialog", { name: "Choose model" });
-    const selected = picker.getByRole("button", { pressed: true }).filter({ hasText: MODEL });
-    await selected.getByText("E2EE", { exact: true }).waitFor();
+    const selected = picker.getByRole("group", { name: "Paid · E2EE", exact: true }).getByRole("button", { pressed: true }).filter({ hasText: MODEL });
     const address = seller.signer.stellarAddress;
-    await selected.getByText(`${address.slice(0, 5)}…${address.slice(-4)}`).waitFor();
+    const short = `Seller ${address.slice(0, 7)}…${address.slice(-5)}`;
+    await selected.getByText(short, { exact: true }).waitFor();
     await picker.getByRole("link", { name: "Compare all models" }).click();
-    await button(page, "Matrix").click();
-    const model = page.getByRole("row").filter({ has: page.getByTitle(address) });
+    const model = page.getByRole("table", { name: "Models" }).getByRole("row").filter({ hasText: short });
     await model.getByText(MODEL, { exact: true }).waitFor();
     await model.getByText("E2EE", { exact: true }).waitFor();
 
@@ -80,15 +85,13 @@ describe("the page", () => {
     await page.clock.runFor(61_000);
     await alert.waitFor({ state: "detached" });
     await page.getByTitle("Choose model").getByText(MODEL, { exact: true }).waitFor();
-    await page.getByText("Encryption active", { exact: true }).waitFor();
     forgive(/status of 503 .*\/v1\/offerings/);
   });
 
-  test("Connect & Sell builds from GitHub and keeps long commands scrollable on desktop and mobile", async () => {
+  test("Connect & sell builds from GitHub and keeps long commands scrollable on desktop and mobile", async () => {
     net.addSeller();
     const page = await openPage();
-    await page.getByRole("link", { name: "Connect & Sell" }).click();
-    await page.getByText("Optional pricing and backend flags").click();
+    await page.getByRole("link", { name: "Connect & sell" }).click();
     const clone = "git clone https://github.com/kimbotai1337/starcast.git";
     const local = "http://127.0.0.1:8787";
     const buyer = page.locator(".buyer-setup .command code");
@@ -98,30 +101,37 @@ describe("the page", () => {
       "node dist/index.js v2-proxy --directory https://directory.0ai.run --require-e2ee --port 8787",
       `ANTHROPIC_BASE_URL=${local} ANTHROPIC_AUTH_TOKEN=local claude`,
     ]);
+    const checkLayout = async () => {
+      for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+        await page.setViewportSize(viewport);
+        const layout = await page.evaluate(() => {
+          const commands = Array.from(document.querySelectorAll<HTMLElement>(".command code"));
+          const containers = [document.documentElement, ...document.querySelectorAll(".page-scroll, .command")];
+          return {
+            fits: containers.every(el => el.scrollWidth <= el.clientWidth),
+            scrolls: commands.some(el => el.scrollWidth > el.clientWidth),
+            singleLine: commands.every(el => {
+              const style = getComputedStyle(el);
+              return el.clientWidth > 0 && style.whiteSpace === "nowrap" && style.overflowX === "auto"
+                && el.scrollHeight <= Math.ceil(parseFloat(style.lineHeight));
+            }),
+          };
+        });
+        assert.deepEqual(layout, { fits: true, scrolls: true, singleLine: true });
+      }
+    };
+    await checkLayout();
+    await page.getByRole("link", { name: "Sell your GPU", exact: true }).click();
+    await page.getByText("Other ways to start it", { exact: true }).click();
     assert.deepEqual(await page.locator(".seller-setup .command code").allTextContents(), [
       `${clone} && cd starcast && for p in packages/starcast-protocol packages/starcast-directory packages/starcast-node cli; do (cd "$p" && npm install && npm run build) || break; done`,
-      "node cli/dist/index.js sell",
-      "node cli/dist/index.js sell --backend ollama --price-in 80 --price-out 240",
       // The earnings estimator's, for the price that is in its fields.
       "node cli/dist/index.js sell --price-in 80 --price-out 240",
+      "node cli/dist/index.js sell",
+      "node cli/dist/index.js sell --backend ollama --price-in 80 --price-out 240",
     ]);
-    for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
-      await page.setViewportSize(viewport);
-      const layout = await page.evaluate(() => {
-        const commands = Array.from(document.querySelectorAll<HTMLElement>(".command code"));
-        const containers = [document.documentElement, ...document.querySelectorAll(".page-scroll, .command")];
-        return {
-          fits: containers.every(el => el.scrollWidth <= el.clientWidth),
-          scrolls: commands.some(el => el.scrollWidth > el.clientWidth),
-          singleLine: commands.every(el => {
-            const style = getComputedStyle(el);
-            return el.clientWidth > 0 && style.whiteSpace === "nowrap" && style.overflowX === "auto"
-              && el.scrollHeight <= Math.ceil(parseFloat(style.lineHeight));
-          }),
-        };
-      });
-      assert.deepEqual(layout, { fits: true, scrolls: true, singleLine: true });
-    }
+    await checkLayout();
+    await page.getByRole("link", { name: "Connect your tools", exact: true }).click();
     await button(page, "Cursor").click();
     await page.getByText(`${local}/v1`, { exact: true }).waitFor();
     await button(page, "Codex").click();

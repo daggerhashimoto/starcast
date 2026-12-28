@@ -1,16 +1,18 @@
-import { useState } from "react";
-import type { DemoProvisionStep, WalletHook } from "../hooks/index.js";
+import { type ReactNode, useEffect, useState } from "react";
+import type { DemoProvisionStep, FreeRelayHook, RelayModel, WalletHook } from "../hooks/index.js";
+import { daily, firstFree } from "./relayWords.js";
 import { Icon } from "./StarcastIcon.js";
-import { CopyValue, Notice, Spinner } from "./ui.js";
+import { Bar, CopyValue, Encryption, Notice, RelayBadge, Spinner } from "./ui.js";
 
-const stages = [
-  ["creating", "Keygen", "Creating a wallet key in this browser"],
-  ["friendbot", "Friendbot", "Getting Testnet XLM for network fees"],
-  ["trustline", "Trustline", "Letting the wallet hold USDC"],
-  ["faucet", "0.25 USDC Drip", "Requesting Testnet USDC"],
-  ["depositing", "Vault Deposit", "Depositing USDC in your vault"],
-  ["approving", "Session Key", "Approving this session to pay per token"],
-  ["ready", "E2EE Ready", "Ready for a private chat"],
+/** What happens in each step, for somebody who has never used Stellar. */
+const steps = [
+  ["creating", "Making a key in this browser"],
+  ["friendbot", "Getting XLM for network fees"],
+  ["trustline", "Letting it hold USDC"],
+  ["faucet", "Getting test USDC"],
+  ["depositing", "Moving USDC into your balance"],
+  ["approving", "Letting this browser pay per token"],
+  ["ready", "Done"],
 ] as const;
 
 export function Faucet({ url }: { url?: string | null }) {
@@ -22,41 +24,22 @@ export function Faucet({ url }: { url?: string | null }) {
 }
 
 function Progress({ step }: { step: DemoProvisionStep }) {
-  const index = stages.findIndex(([key]) => key === (step === "needs_manual_faucet" ? "faucet" : step));
-  if (index === -1) return null;
-  const ready = step === "ready";
   const manual = step === "needs_manual_faucet";
+  const index = steps.findIndex(([key]) => key === (manual ? "faucet" : step));
+  if (index === -1) return null;
   return (
     <div className="setup-progress" role="status" data-step={step}>
       <div className="between">
-        <span className="inline">{ready ? <Icon name="check" size={15} /> : !manual && <Spinner />}
-          {manual ? "Add Testnet USDC to continue" : stages[index]![2]}</span>
-        <span className="mono">{index + 1}/{stages.length}</span>
+        <strong>{manual ? "Add Testnet USDC to continue" : step === "ready" ? "Your wallet is ready" : "Setting up your wallet"}</strong>
+        {!manual && <span>{steps[index]![1]}</span>}
       </div>
-      <ol className="stages" aria-hidden="true">
-        {stages.map(([key, label], i) => (
-          <li key={key} className={i < index || ready ? "done" : i === index ? (manual ? "blocked" : "current") : ""}>
-            <span>{label}</span>
-          </li>
-        ))}
-      </ol>
+      <Bar share={(index + 1) / steps.length} />
     </div>
   );
 }
 
 export function needsSetup(wallet: WalletHook) {
   return !wallet.active || wallet.isConnecting || (wallet.mode === "demo" && wallet.demoProvisionStep !== "ready");
-}
-
-function ConnectFreighter({ wallet, compact, onStart }: Pick<QuickstartProps, "wallet" | "compact" | "onStart">) {
-  return (
-    <button type="button" className="btn secondary" onClick={() => {
-      onStart?.();
-      void wallet.connectFreighter();
-    }}>
-      {!compact && <Icon name="wallet" size={17} />}Connect Freighter
-    </button>
-  );
 }
 
 /** Stays, whatever fails after it. */
@@ -76,17 +59,15 @@ function ReplaceDemo({ wallet }: { wallet: WalletHook }) {
       </Notice>
       <div className="setup-buttons">
         <button type="button" className="btn destructive" onClick={() => void replace()}>Delete and start a new one</button>
-        <button type="button" className="btn secondary" onClick={() => setConfirm(false)}>Cancel</button>
+        <button type="button" className="btn" onClick={() => setConfirm(false)}>Cancel</button>
       </div>
     </>
   ) : (
     <>
       <Notice>{UNREADABLE}{wallet.error && wallet.error !== UNREADABLE && ` ${wallet.error}`}</Notice>
       <div className="setup-buttons">
-        <button type="button" className="btn primary" onClick={() => setConfirm(true)}>
-          <Icon name="spark" size={17} />Start a new demo wallet
-        </button>
-        <ConnectFreighter wallet={wallet} />
+        <button type="button" className="btn primary" onClick={() => setConfirm(true)}>Start a new demo wallet</button>
+        <button type="button" className="btn" onClick={() => void wallet.connectFreighter()}>Connect Freighter</button>
       </div>
     </>
   );
@@ -94,35 +75,20 @@ function ReplaceDemo({ wallet }: { wallet: WalletHook }) {
 
 interface QuickstartProps {
   wallet: WalletHook;
-  compact?: boolean;
-  openVault?: () => void;
-  /** Runs first when somebody asks for a wallet. */
-  onStart?: () => void;
+  /** What starts it, while nothing is going on. */
+  children?: ReactNode;
 }
 
-export function Quickstart({ wallet, compact, openVault, onStart }: QuickstartProps) {
+/** The setup of a wallet, wherever it is shown: how far it is, what is missing, and what starts it. */
+export function Quickstart({ wallet, children }: QuickstartProps) {
   const step = wallet.demoProvisionStep;
   const manual = step === "needs_manual_faucet";
-  const retry = step === "error";
   const pending = wallet.isConnecting;
-  const start = () => {
-    onStart?.();
-    void wallet.startDemo();
-  };
-  if (compact && (manual || wallet.error || wallet.isDemoUnreadable)) {
-    return (
-      <div className="dock-setup">
-        <span>{manual ? "Add Testnet USDC to continue." : "Wallet setup needs attention."}</span>
-        <button type="button" className="text-link" onClick={openVault}>Open wallet</button>
-      </div>
-    );
-  }
   if (wallet.isDemoUnreadable && !pending) {
-    return <section className="quickstart" aria-label="Wallet"><ReplaceDemo wallet={wallet} /></section>;
+    return <section className="quickstart" aria-label="Wallet setup"><ReplaceDemo wallet={wallet} /></section>;
   }
   return (
-    <section className={compact ? "quickstart dock-setup" : "quickstart"} aria-label="Wallet">
-      {compact && !pending && <span>Connect a wallet to continue this chat.</span>}
+    <section className="quickstart" aria-label="Wallet setup">
       <Progress step={step} />
       {manual && wallet.address && (
         <div className="faucet-recovery">
@@ -135,16 +101,57 @@ export function Quickstart({ wallet, compact, openVault, onStart }: QuickstartPr
         {manual ? "The automatic faucet couldn’t fund this wallet." : wallet.error}
       </Notice>}
       {pending && step === "idle" && <div className="inline" role="status"><Spinner />Connecting wallet…</div>}
-      {!pending && (
+      {!pending && (manual ? (
+        <div className="setup-buttons"><button type="button" className="btn primary" onClick={() => void wallet.startDemo()}>Resume setup</button></div>
+      ) : children ?? (
         <div className="setup-buttons">
-          <button type="button" className="btn primary" onClick={start} title="Set up a demo wallet with Testnet USDC">
-            {!compact && <Icon name="spark" size={17} />}{manual ? "Resume setup" : retry ? "Retry setup" :
-              wallet.hasDemoWallet ? "Resume demo wallet" : "Start Private Chat in 10s"}
+          <button type="button" className="btn primary" onClick={() => void wallet.startDemo()}>
+            {step === "error" ? "Retry setup" : wallet.hasDemoWallet ? "Resume demo wallet" : "Create a demo wallet"}
           </button>
-          {!manual && <ConnectFreighter wallet={wallet} compact={compact} onStart={onStart} />}
+          <button type="button" className="btn" onClick={() => void wallet.connectFreighter()}>Connect Freighter</button>
         </div>
-      )}
-      {!wallet.hasDemoWallet && !pending && !compact && <p className="setup-hint">Makes a demo wallet in this browser and fills it with Testnet USDC.</p>}
+      ))}
     </section>
+  );
+}
+
+interface StartProps {
+  wallet: WalletHook;
+  relay: FreeRelayHook;
+  /** Somebody tried to send before they chose. */
+  asked: boolean;
+  free: (model: RelayModel) => void;
+  demo: () => void;
+  freighter: () => void;
+}
+
+/** The two ways to start, side by side. Neither is chosen for anybody, and each says who can read the messages. */
+export function Start({ wallet, relay, asked, free, demo, freighter }: StartProps) {
+  const model = firstFree(relay.models);
+  const guest = model?.guest;
+  const step = wallet.demoProvisionStep;
+  // Until the relay has answered once, its place stays free, so that nothing moves when it does.
+  const [hasAnswered, setHasAnswered] = useState(!relay.loading);
+  useEffect(() => { if (!relay.loading) setHasAnswered(true); }, [relay.loading]);
+  return (
+    <Quickstart wallet={wallet}>
+      <div className="choices" role="group" aria-label="How to start" data-asked={asked}>
+        <button type="button" className="choice" onClick={demo}>
+          <strong>Private</strong>
+          <span>{step === "error" ? "Try the wallet setup again." : wallet.hasDemoWallet ? "Resume the demo wallet of this browser." :
+            "Only the GPU that answers can read it. Sets up a demo wallet with test USDC."}</span>
+          <Encryption active />
+        </button>
+        {guest && (
+          <button type="button" className="choice" onClick={() => free(model)}>
+            <strong>Free</strong>
+            <span>{daily(guest)}, no wallet. Starcast’s relay can read them.</span>
+            <RelayBadge />
+          </button>
+        )}
+        {!guest && !hasAnswered && <span className="choice choice-gap" aria-hidden="true" />}
+      </div>
+      <p className="setup-hint">Have a Stellar wallet? <button type="button" className="text-link" onClick={freighter}>Connect Freighter</button></p>
+    </Quickstart>
   );
 }

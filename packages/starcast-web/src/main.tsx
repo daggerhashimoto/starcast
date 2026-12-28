@@ -36,7 +36,7 @@ function Recovery() {
         <p>Reload the page to try again.</p>
         <p className="notice warning">
           Reloading clears Freighter’s in-memory session key. If you have open channels, reconnect and
-          choose Settle Channel in Receipts &amp; Channels. Use Reclaim Channel to request a close,
+          choose Settle channels in Receipts. Use Reclaim channel to request a close,
           then use it again after the waiting period to recover your reserve.
         </p>
         <button className="btn primary" type="button" onClick={() => window.location.reload()}>Reload page</button>

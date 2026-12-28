@@ -1,11 +1,14 @@
-/** The command palette, the models observatory, Points and Connect & Sell, as people use them. */
+/** The command palette, the models, Points and the pages for tools and sellers, as people use them. */
 
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import type { Page } from "playwright";
 import { MODEL, offering } from "../support.js";
 import { TOP_BUYER, TOP_SELLER } from "../testnet.js";
-import { button, context, field, forgive, misfits, net, openPage, openVault, origin, say, startDemo, walletAddress } from "./harness.js";
+import {
+  button, choice, closeSettings, context, field, forgive, misfits, net, openPage, openSettings, openVault, origin, say, startDemo, walletAddress,
+  walletButton,
+} from "./harness.js";
 
 const LARGE = "qwen/qwen4-35b-a3b";
 
@@ -31,6 +34,8 @@ function twoSellers() {
 
 const models = (page: Page) => page.getByRole("dialog", { name: "Choose model" });
 const palette = (page: Page) => page.getByRole("dialog", { name: "Command palette" });
+/** The listings are there once a model with a maker in its name is chosen. */
+const listed = (page: Page) => page.getByTitle("Choose model").getByText(/\w\/\w/).waitFor();
 
 async function runCommand(page: Page, query: string, name: RegExp) {
   await page.keyboard.press("ControlOrMeta+k");
@@ -43,12 +48,12 @@ describe("the command palette", () => {
   test("opens by key and button, moves with the arrows and closes again", async () => {
     twoSellers();
     const page = await openPage();
-    await page.getByText("2 GPUs online", { exact: true }).waitFor();
+    await listed(page);
     await page.keyboard.press("ControlOrMeta+k");
     const options = palette(page).getByRole("option");
     const count = await options.count();
-    assert.equal(count, 12);
-    for (const group of ["Switch Model", "Navigate", "Actions"]) await palette(page).getByRole("group", { name: group }).waitFor();
+    assert.equal(count, 13);
+    for (const group of ["Switch model", "Go to", "Actions"]) await palette(page).getByRole("group", { name: group }).waitFor();
     const selected = () => options.evaluateAll(all => all.findIndex(option => option.ariaSelected === "true"));
     assert.equal(await selected(), 0);
     await page.keyboard.press("ArrowDown");
@@ -76,7 +81,7 @@ describe("the command palette", () => {
       location.hash = "#models";
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true }));
     });
-    await page.locator(".observatory").waitFor();
+    await page.getByRole("heading", { name: "Models", level: 1 }).waitFor();
     assert.ok(await palette(page).isVisible());
   });
 
@@ -84,7 +89,7 @@ describe("the command palette", () => {
     twoSellers();
     await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
     const page = await openPage();
-    await page.getByText("2 GPUs online", { exact: true }).waitFor();
+    await listed(page);
 
     await runCommand(page, "l4", new RegExp(MODEL));
     await page.getByTitle("Choose model").getByText(MODEL, { exact: true }).waitFor();
@@ -92,34 +97,151 @@ describe("the command palette", () => {
     await page.getByTitle("Choose model").getByText(LARGE, { exact: true }).waitFor();
     await palette(page).waitFor({ state: "detached" });
 
-    await runCommand(page, "points", /Points Explorer/);
-    await page.getByRole("heading", { name: "Points explorer" }).waitFor();
+    await runCommand(page, "points", /^Points/);
+    await page.getByRole("heading", { name: "Points", level: 1 }).waitFor();
     await palette(page).waitFor({ state: "detached" });
 
     const theme = () => page.evaluate(() => document.documentElement.dataset.theme);
     const before = await theme();
-    await runCommand(page, "theme", /Toggle Dark\/Light Theme/);
+    await runCommand(page, "theme", /^Use the (dark|light) theme/);
     await palette(page).waitFor({ state: "detached" });
     assert.notEqual(await theme(), before);
 
-    await runCommand(page, "require", /Toggle Require E2EE/);
+    await runCommand(page, "require", /^Require encryption/);
     await palette(page).waitFor({ state: "detached" });
-    await runCommand(page, "new chat", /New Chat/);
-    await page.getByRole("switch", { name: "Require E2EE", checked: false }).waitFor();
+    await runCommand(page, "new chat", /^New chat/);
+    await (await openSettings(page)).getByRole("switch", { name: "Require encryption", checked: false }).waitFor();
+    await closeSettings(page);
 
-    await runCommand(page, "proxy", /Copy Local E2EE Proxy Command/);
-    await palette(page).getByRole("status").getByText(/^Proxy command copied\./).waitFor();
+    await runCommand(page, "proxy", /^Copy the proxy command/);
+    await palette(page).getByRole("status").getByText(/^Copied\. Build the CLI first/).waitFor();
     assert.equal(
       await page.evaluate(() => navigator.clipboard.readText()),
       "node dist/index.js v2-proxy --directory https://directory.0ai.run --require-e2ee --port 8787",
     );
     await page.keyboard.press("Escape");
-    await runCommand(page, "vault", /Open Vault & Wallet/);
-    await page.getByRole("dialog", { name: "Vault & Wallet" }).waitFor();
+    await runCommand(page, "vault", /^Open wallet/);
+    await page.getByRole("dialog", { name: "Wallet", exact: true }).waitFor();
   });
 });
 
-describe("the chat cockpit", () => {
+describe("a first message without a wallet", () => {
+  const text = "Is this private?";
+  const message = (page: Page) => page.getByLabel("Message", { exact: true });
+
+  test("asks how to send it, then goes out by itself, encrypted, once the wallet is ready", async () => {
+    const seller = net.addSeller();
+    net.relay.isOn = true;
+    const page = await openPage();
+    await choice(page, "Free").waitFor();
+    // The one that keeps messages private comes first.
+    assert.deepEqual(await page.getByRole("group", { name: "How to start" }).getByRole("button").locator("strong").allInnerTexts(), ["Private", "Free"]);
+    await message(page).fill(text);
+    await message(page).press("Enter");
+    await page.getByRole("alert").getByText("Choose how to send it", { exact: true }).waitFor();
+    assert.equal(await message(page).inputValue(), text);
+    assert.equal(seller.requests.length + net.relay.requests.length, 0);
+    await choice(page, "Private").click();
+    await page.getByText(`You said: ${text}`, { exact: true }).waitFor();
+    assert.equal(await message(page).inputValue(), "");
+    assert.equal(net.relay.requests.length, 0);
+    assert.doesNotMatch(JSON.stringify(seller.requests), /private\?/);
+  });
+
+  test("goes to the free relay only when that was picked", async () => {
+    const seller = net.addSeller();
+    net.relay.isOn = true;
+    const page = await openPage();
+    await choice(page, "Free").waitFor();
+    await message(page).fill(text);
+    await button(page, "Send").click();
+    await page.getByRole("alert").getByText("Choose how to send it", { exact: true }).waitFor();
+    await choice(page, "Free").click();
+    await page.getByText(`You said: ${text}`, { exact: true }).waitFor();
+    assert.equal(net.relay.requests.length, 1);
+    assert.equal(seller.requests.length, 0);
+    assert.deepEqual(net.writes, []);
+  });
+
+  test("stays in the box if it was changed while the wallet was set up", async () => {
+    const seller = net.addSeller();
+    const page = await openPage();
+    await listed(page);
+    let goOn = () => {};
+    const held = new Promise<void>(resolve => { goOn = resolve; });
+    await page.route("**/v1/testnet/faucet", async route => {
+      await held;
+      await route.fallback();
+    });
+    await message(page).fill(text);
+    await message(page).press("Enter");
+    await choice(page, "Private").click();
+    await page.getByRole("status").getByText("Sends once your wallet is ready", { exact: true }).waitFor();
+    await message(page).fill(`${text} And cheap?`);
+    await page.getByText("Sends once your wallet is ready", { exact: true }).waitFor({ state: "detached" });
+    goOn();
+    await page.getByRole("region", { name: "Wallet setup" }).waitFor({ state: "detached" });
+    await walletButton(page).getByText("0.20 USDC", { exact: true }).waitFor();
+    assert.equal(await message(page).inputValue(), `${text} And cheap?`);
+    assert.equal(seller.requests.length, 0);
+  });
+
+  test("stays in the box if the setup stops, and is sent by hand", async () => {
+    const seller = net.addSeller();
+    net.faucet = "limited";
+    const page = await openPage();
+    await listed(page);
+    await message(page).fill(text);
+    await message(page).press("Enter");
+    await page.getByRole("alert").getByText("Choose how to send it", { exact: true }).waitFor();
+    await choice(page, "Private").click();
+    await page.locator('[data-step="needs_manual_faucet"]').waitFor();
+    // Getting USDC by hand can take any time. By then nobody expects a message to go out by itself.
+    const address = (await page.getByText(/^G[A-Z2-7]{55}$/).textContent())!;
+    net.accounts.get(address)!.usdc = 200_000_000n;
+    await button(page, "Resume setup").click();
+    await page.getByRole("region", { name: "Wallet setup" }).waitFor({ state: "detached" });
+    assert.equal(await message(page).inputValue(), text);
+    assert.equal(seller.requests.length, 0);
+    await button(page, "Send").click();
+    await page.getByText(`You said: ${text}`, { exact: true }).waitFor();
+    forgive(/status of 429 .*\/v1\/testnet\/faucet\)/);
+  });
+
+  test("finds each way to start where it was, also when the free one takes its time to show", async () => {
+    net.addSeller();
+    net.relay.isOn = true;
+    const page = await context.newPage();
+    let goOn = () => {};
+    const held = new Promise<void>(resolve => { goOn = resolve; });
+    await page.route("**/api/mpp/info", async route => {
+      await held;
+      await route.fallback();
+    });
+    await page.goto(origin);
+    await listed(page);
+    const place = async () => {
+      const { x, y, width } = (await choice(page, "Private").boundingBox())!;
+      return [x, y, width].map(Math.round);
+    };
+    const before = await place();
+    assert.equal(await page.getByRole("group", { name: "How to start" }).getByRole("button").count(), 1);
+    goOn();
+    await choice(page, "Free").waitFor();
+    assert.deepEqual(await place(), before);
+  });
+
+  test("has one way to go while the relay is down, and no word about the other", async () => {
+    net.addSeller();
+    const page = await openPage();
+    await listed(page);
+    assert.equal(await page.getByRole("group", { name: "How to start" }).getByRole("button").count(), 1);
+    await choice(page, "Private").waitFor();
+    assert.equal(await page.getByText(/relay|free/i).count(), 0);
+  });
+});
+
+describe("the chat", () => {
   test("the draft shows what it will cost with the model that was picked", async () => {
     const { large } = twoSellers();
     const page = await openPage();
@@ -129,7 +251,7 @@ describe("the chat cockpit", () => {
     const text = "How would you compare these two plans?";
     await page.getByLabel("Message", { exact: true }).fill(text);
     const tokens = Math.ceil(Buffer.byteLength(text) / 3);
-    await page.getByText(`≈ ${tokens} tokens · ${Number(((tokens * 80) / 1_000).toPrecision(3))} µUSDC`).waitFor();
+    await page.getByText(`≈ ${tokens} tokens · ${((tokens * 80) / 1e9).toFixed(9).replace(/0+$/, "")} USDC`).waitFor();
     assert.equal(large.requests.length, 0);
   });
 
@@ -174,7 +296,8 @@ describe("the chat cockpit", () => {
 
     await say(page, "one");
     await box.getByTitle("Reasoning effort: High").click();
-    await message.click();
+    // The menu may lie on top of the middle of it.
+    await message.click({ position: { x: 8, y: 8 } });
     await levels.waitFor({ state: "detached" });
     await box.getByTitle("Reasoning effort: High").click();
     await levels.getByRole("button", { name: /^Auto/ }).click();
@@ -185,7 +308,7 @@ describe("the chat cockpit", () => {
   test("an empty chat fits its window, with nothing cut off or on top of its text", async () => {
     twoSellers();
     const page = await openPage();
-    await page.getByText("2 GPUs online", { exact: true }).waitFor();
+    await listed(page);
     for (const [width, height] of [[1680, 930], [1440, 790], [1280, 720], [1100, 900], [1024, 768], [390, 844], [360, 740], [320, 568]] as const) {
       await page.setViewportSize({ width, height });
       // In the last one the setup scrolls, as it should. The message box and its menus still have to fit.
@@ -206,6 +329,83 @@ describe("the chat cockpit", () => {
     }
   });
 
+  /** Where the message box stands from now on, frame by frame. */
+  const watchBox = (page: Page) => page.evaluate(() => {
+    const seen = ((window as unknown as { tops: number[] }).tops = []) as number[];
+    const look = () => {
+      const top = Math.round(document.querySelector(".composer")!.getBoundingClientRect().top);
+      if (seen.at(-1) !== top) seen.push(top);
+      requestAnimationFrame(look);
+    };
+    look();
+  });
+  const boxTops = (page: Page) => page.evaluate(() => (window as unknown as { tops: number[] }).tops);
+
+  test("the message box is seen going to the foot of the page with the first message, and only then", async () => {
+    net.addSeller();
+    const page = await openPage();
+    await startDemo(page);
+    await watchBox(page);
+    await say(page, "Hello");
+    await page.waitForFunction(() => document.getAnimations().every(a => !(a.effect as KeyframeEffect).target?.matches(".composer-area")));
+    const tops = await boxTops(page);
+    assert.ok(tops.length > 4 && tops.every((top, i) => i === 0 || top >= tops[i - 1]!), String(tops));
+
+    await page.getByRole("button", { name: "New chat", exact: true }).first().click();
+    await page.getByRole("heading", { name: /^Ask anything/ }).waitFor();
+    await watchBox(page);
+    await page.getByRole("list", { name: "Chats" }).getByText("Hello", { exact: true }).click();
+    await page.locator('[data-role="assistant"]').waitFor();
+    assert.ok((await boxTops(page)).length <= 2);
+
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.getByRole("button", { name: "New chat", exact: true }).first().click();
+    await page.getByRole("heading", { name: /^Ask anything/ }).waitFor();
+    await watchBox(page);
+    await say(page, "Hello again");
+    assert.ok((await boxTops(page)).length <= 2);
+  });
+
+  test("the message box keeps its place while a first message waits for the wallet and goes out", async () => {
+    net.addSeller();
+    const page = await openPage();
+    await page.getByLabel("Message", { exact: true }).fill("Hello");
+    await page.keyboard.press("Enter");
+    await watchBox(page);
+    await choice(page, "Private").click();
+    await page.locator('[data-role="assistant"][data-status="complete"]').waitFor();
+    const tops = await boxTops(page);
+    assert.ok(Math.max(...tops) - Math.min(...tops) < 12, String(tops));
+  });
+
+  test("a later visit shows neither the first one nor any other page for a moment", async () => {
+    net.addSeller();
+    net.relay.isOn = true;
+    const page = await openPage();
+    await choice(page, "Free").click();
+    await say(page, "Hello");
+    await context.addInitScript(() => {
+      const seen = ((window as unknown as { seen: string[] }).seen = []) as string[];
+      const look = () => {
+        const title = document.querySelector<HTMLElement>(".hero h1");
+        const shown = title?.checkVisibility({ visibilityProperty: true }) ? title.innerText : "";
+        const state = `${shown}${document.querySelector(".sc-rim") ? " with the ribbon" : ""}`;
+        if (state && seen.at(-1) !== state) seen.push(state);
+        requestAnimationFrame(look);
+      };
+      requestAnimationFrame(look);
+    });
+    await page.reload();
+    await page.getByRole("list", { name: "Chats" }).getByText("Hello", { exact: true }).waitFor();
+    await page.getByRole("heading", { level: 1 }).waitFor();
+    await listed(page);
+    assert.deepEqual(await page.evaluate(() => (window as unknown as { seen: string[] }).seen), ["Ask anything, in private"]);
+    // Without anything to open there is nothing to wait for.
+    await page.evaluate(() => localStorage.clear());
+    await page.reload();
+    await page.getByRole("heading", { name: /^Private intelligence/ }).waitFor();
+  });
+
   test("a demo wallet that does not open can be replaced on the spot, but only after a question", async () => {
     net.addSeller();
     const page = await openPage();
@@ -222,7 +422,7 @@ describe("the chat cockpit", () => {
       };
     }));
     await page.reload();
-    const setup = page.getByRole("region", { name: "Wallet", exact: true });
+    const setup = page.getByRole("region", { name: "Wallet setup" });
     await setup.getByRole("alert").getByText("This browser can no longer open its demo wallet.").waitFor();
     assert.equal(await button(page, "Resume demo wallet").count(), 0);
     for (const [width, height] of [[1680, 930], [1280, 720], [390, 844]] as const) {
@@ -251,8 +451,16 @@ describe("the chat cockpit", () => {
     const page = await openPage();
     const moving = () => page.locator(".sc-rim").evaluate(rim =>
       rim.getAnimations({ subtree: true }).filter(animation => animation.playState === "running").length);
-    await page.getByRole("switch", { name: "Require E2EE" }).click();
+    await (await openSettings(page)).getByRole("switch", { name: "Require encryption", checked: true }).click();
+    await closeSettings(page);
+    assert.ok(await moving() > 0);
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.waitForFunction(() => document.getAnimations().every(animation => animation.playState !== "running"));
+    assert.equal(await moving(), 0);
+    await page.emulateMedia({ reducedMotion: "no-preference" });
     await startDemo(page);
+    // The light is for the first visit.
+    await page.locator(".sc-rim").waitFor({ state: "detached" });
     const status = (text: string) => page.locator(".composer-bar").getByText(text, { exact: true });
     await status("Plaintext · Messages are unencrypted").waitFor();
     // On a phone such a status takes a line of its own, and leaves the other to the pickers.
@@ -269,34 +477,37 @@ describe("the chat cockpit", () => {
       }
     };
     await fits();
-    await runCommand(page, "require", /Toggle Require E2EE/);
-    await status("E2EE unavailable · Choose an encrypted model").waitFor();
+    await runCommand(page, "require", /^Require encryption/);
+    await status("Not encrypted · Choose an encrypted model").waitFor();
     await fits();
     await page.setViewportSize({ width: 1280, height: 720 });
-    await runCommand(page, "require", /Toggle Require E2EE/);
+    await runCommand(page, "require", /^Require encryption/);
     await status("Plaintext · Messages are unencrypted").waitFor();
-    assert.ok(await moving() > 0);
-    await page.emulateMedia({ reducedMotion: "reduce" });
-    await page.waitForFunction(() => document.getAnimations().every(animation => animation.playState !== "running"));
-    assert.equal(await moving(), 0);
     net.addSeller();
     await page.reload();
     await page.locator(".composer-bar").getByText("End-to-end encrypted", { exact: true }).waitFor();
   });
 
-  test("setup names its seven steps, and the vault has the faucet and copies the address", async () => {
+  test("setup says what it is doing at each step, and the wallet has the faucet and copies the address", async () => {
     net.faucet = "limited";
     await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
     const page = await openPage();
-    await button(page, "Start Private Chat in 10s").click();
-    const progress = page.locator('[data-step="needs_manual_faucet"]');
-    await progress.waitFor();
-    assert.deepEqual(await progress.locator(".stages li").allInnerTexts(),
-      ["Keygen", "Friendbot", "Trustline", "0.25 USDC Drip", "Vault Deposit", "Session Key", "E2EE Ready"]);
+    await page.evaluate(() => {
+      const seen = ((window as unknown as { seen: string[] }).seen = []) as string[];
+      new MutationObserver(() => {
+        const step = document.querySelector(".setup-progress .between span")?.textContent;
+        if (step && !seen.includes(step)) seen.push(step);
+      }).observe(document.body, { childList: true, subtree: true, characterData: true });
+    });
+    await choice(page, "Private").click();
+    await page.locator('[data-step="needs_manual_faucet"]').getByText("Add Testnet USDC to continue", { exact: true }).waitFor();
     const address = (await page.getByText(/^G[A-Z2-7]{55}$/).textContent())!;
     net.accounts.get(address)!.usdc = 200_000_000n;
     await button(page, "Resume setup").click();
-    await page.getByRole("region", { name: "Wallet", exact: true }).waitFor({ state: "detached" });
+    await page.getByRole("region", { name: "Wallet setup" }).waitFor({ state: "detached" });
+    const seen = await page.evaluate(() => (window as unknown as { seen: string[] }).seen);
+    for (const step of ["Making a key in this browser", "Getting XLM for network fees", "Letting it hold USDC", "Getting test USDC",
+      "Moving USDC into your balance", "Letting this browser pay per token"]) assert.ok(seen.includes(step), `${step} is not in ${seen}`);
     const vault = await openVault(page);
     assert.equal(await vault.getByRole("link", { name: "Circle Testnet Faucet" }).getAttribute("href"), "https://faucet.circle.com");
     assert.equal(await walletAddress(vault), address);
@@ -305,7 +516,7 @@ describe("the chat cockpit", () => {
     assert.equal(await page.evaluate(() => navigator.clipboard.readText()), address);
     await button(vault, "Close drawer").click();
     await page.getByRole("link", { name: "Points", exact: true }).click();
-    await button(page, "My Wallet").click();
+    await button(page, "My wallet").click();
     assert.equal(await page.getByLabel("Stellar address", { exact: true }).inputValue(), address);
     await page.getByRole("region", { name: "Look up an account" }).getByTitle(address, { exact: true }).waitFor();
     forgive(/status of 429 .*\/v1\/testnet\/faucet\)/);
@@ -327,7 +538,7 @@ describe("the chat cockpit", () => {
     await page.getByText("You said: first question").waitFor();
     await button(page, "Collapse sidebar").click();
     await threads.waitFor({ state: "detached" });
-    await page.getByRole("switch", { name: "Require E2EE", checked: true }).waitFor();
+    await button(page, "New chat").waitFor();
     await page.reload();
     await button(page, "Expand sidebar").click();
     await button(page, "second one").waitFor();
@@ -364,60 +575,82 @@ describe("the chat cockpit", () => {
     });
     await page.goto(origin);
     await page.getByRole("heading", { level: 1 }).waitFor();
-    const loaded = await page.evaluate(async () => {
+    const loaded = () => page.evaluate(async () => {
       await document.fonts.ready;
-      return [...new Set([...document.fonts].filter(font => font.status === "loaded").map(font => font.family.replaceAll('"', "")))];
+      return [...new Set([...document.fonts].filter(font => font.status === "loaded").map(font => font.family.replaceAll('"', "")))].sort();
     });
-    assert.deepEqual(loaded.sort(), ["Inter", "Plex"]);
+    // The one for code waits until there is code.
+    assert.deepEqual(await loaded(), ["Inter"]);
+    await page.goto(`${origin}/#connect`);
+    await page.locator(".command code").first().waitFor();
+    assert.deepEqual(await loaded(), ["Inter", "Plex"]);
     assert.ok(fonts.length >= 2 && fonts.every(url => url.startsWith(`${origin}/starcast/`) && url.endsWith(".woff2")), String(fonts));
   });
 });
 
-describe("the models observatory", () => {
-  test("shows cards and a matrix, and filters both", async () => {
+describe("the models", () => {
+  test("are listed in one table that sorts by each column, and filters", async () => {
     twoSellers();
     const page = await openPage();
     await page.getByRole("link", { name: "Models", exact: true }).click();
-    const cards = page.getByRole("list", { name: "Models" }).getByRole("listitem");
-    await cards.nth(1).waitFor();
-    assert.equal(await cards.count(), 2);
-    await page.getByRole("img", { name: "Secret Shopper score: 90%" }).first().waitFor();
-    await button(page, "TEE").click();
-    await cards.nth(1).waitFor({ state: "detached" });
-    await cards.getByRole("heading", { name: LARGE }).waitFor();
-    await button(page, "Matrix").click();
-    const rows = page.getByRole("table").getByRole("row");
+    const table = page.getByRole("table", { name: "Models" });
+    const rows = table.locator("tbody").getByRole("row");
+    await rows.nth(1).waitFor();
     assert.equal(await rows.count(), 2);
-    await rows.nth(1).getByText("TEE", { exact: true }).waitFor();
+    await rows.first().getByRole("cell", { name: "90%", exact: true }).waitFor();
+    const order = () => rows.getByRole("button", { name: /^Details of/ }).allInnerTexts();
+    // The cheapest first, until somebody asks for another order.
+    const sorted = table.locator("[aria-sort]");
+    assert.deepEqual([await sorted.innerText(), await sorted.getAttribute("aria-sort")], ["Output", "ascending"]);
+    assert.deepEqual(await order(), [MODEL, LARGE]);
+    await button(table, "Context").click();
+    assert.deepEqual([await sorted.innerText(), await sorted.getAttribute("aria-sort")], ["Context", "descending"]);
+    assert.deepEqual(await order(), [LARGE, MODEL]);
+    await button(table, "Context").click();
+    assert.equal(await sorted.getAttribute("aria-sort"), "ascending");
+    assert.deepEqual(await order(), [MODEL, LARGE]);
+
     await button(page, "TEE").click();
-    await rows.nth(2).waitFor();
+    await rows.nth(1).waitFor({ state: "detached" });
+    await rows.first().getByRole("rowheader").getByText(LARGE, { exact: true }).waitFor();
+    await rows.first().getByText("TEE", { exact: true }).waitFor();
+    await button(page, "TEE").click();
+    await rows.nth(1).waitFor();
     await page.getByLabel("Search models, sellers or GPUs").fill("h100");
-    await rows.nth(2).waitFor({ state: "detached" });
+    await rows.nth(1).waitFor({ state: "detached" });
     await page.getByLabel("Search models, sellers or GPUs").fill("nothing like this");
     await page.getByRole("status").getByText("No models match these filters.").waitFor();
     await button(page, "Clear filters").click();
-    await rows.nth(2).waitFor();
-    await page.reload();
-    await rows.nth(2).waitFor();
+    await rows.nth(1).waitFor();
+    for (const [width, height] of [[1440, 900], [1000, 800], [900, 800], [390, 844], [320, 568]] as const) {
+      await page.setViewportSize({ width, height });
+      const cutOff = await page.locator(".models-page").evaluate(element => [...element.querySelectorAll("th, td, button, .badge")]
+        .filter(part => part.getBoundingClientRect().right > element.getBoundingClientRect().right + 1 && !part.closest(".filter-pills")).map(part => part.textContent));
+      assert.deepEqual(cutOff, [], String(width));
+      assert.ok(await page.locator(".page-scroll").evaluate(element => element.scrollWidth <= element.clientWidth), `${width} scrolls sideways`);
+    }
+    await button(page, `Chat with ${LARGE}`).click();
+    await page.getByTitle("Choose model").getByText(LARGE, { exact: true }).waitFor();
   });
 
   test("the estimator follows its presets and sliders, and says what a model cannot take", async () => {
     twoSellers();
     const page = await openPage();
     await page.goto(`${origin}/#models`);
+    await page.getByText("What would it cost?", { exact: true }).click();
     const estimator = page.getByRole("region", { name: "Token cost estimator" });
     const cost = (name: string) => estimator.getByRole("listitem").filter({ hasText: name });
     await cost(LARGE).getByText("$0.00308", { exact: true }).waitFor();
     await cost("Frontier API").getByText("$0.108", { exact: true }).waitFor();
-    await cost("Frontier API").getByText("Reference benchmark").waitFor();
+    await cost("Frontier API").getByText("For comparison").waitFor();
     await cost(MODEL).getByText("Too long for its context window").waitFor();
-    await button(page, "Quick Chat").click();
+    await button(page, "Quick chat").click();
     await cost(MODEL).getByText("$0.0002", { exact: true }).waitFor();
     assert.match((await estimator.getByRole("listitem").first().textContent())!, new RegExp(MODEL));
-    await button(page, "Agent Loop").click();
+    await button(page, "Agent loop").click();
     await cost(LARGE).getByText("$0.0095", { exact: true }).waitFor();
     // All of the input from the cache: 100,000 x 5 + 15,000 x 450 nanodollars.
-    await estimator.getByRole("slider", { name: "Cache hit" }).press("End");
+    await estimator.getByRole("slider", { name: "Cached input" }).press("End");
     await cost(LARGE).getByText("$0.00725", { exact: true }).waitFor();
   });
 
@@ -425,16 +658,16 @@ describe("the models observatory", () => {
     const { large } = twoSellers();
     const page = await openPage();
     await page.goto(`${origin}/#models`);
-    await button(page, `Inspect node ${LARGE}`).click();
-    const drawer = page.getByRole("dialog", { name: "Inspect node" });
-    await drawer.getByText("Ed25519 signature verified").waitFor();
+    await button(page, `Details of ${LARGE}`).click();
+    const drawer = page.getByRole("dialog", { name: "Model details" });
+    await drawer.getByText("Your browser checked the listing’s Ed25519 signature against this seller’s key.").waitFor();
     const manifest = large.manifest();
     for (const value of [manifest.seller_address, manifest.seller_ed25519_pk, manifest.encryption_x25519_pk!]) {
       await drawer.getByTitle(value, { exact: true }).waitFor();
     }
     await button(drawer, "Copy X25519 public key").waitFor();
     assert.equal(await field(drawer, "Context window").textContent(), "262,144 tokens");
-    assert.equal(await field(drawer, "Pass rate").textContent(), "90% (9/10)");
+    assert.equal(await field(drawer, "Tests passed").textContent(), "90% (9/10)");
     assert.equal(await field(drawer, "Quantization").textContent(), "FP8");
     const report = drawer.getByRole("link", { name: "Open report" });
     assert.equal(await report.getAttribute("href"), "https://example.com/attestation");
@@ -457,7 +690,7 @@ describe("points and selling", () => {
     assert.equal(await epoch.getByRole("progressbar", { name: "Epoch progress" }).getAttribute("aria-valuenow"), "71");
     await button(epoch, "Copy audit hash").waitFor();
     const mechanics = page.getByRole("region", { name: "How points work" });
-    for (const name of ["Verified Uptime", "Honest Metered Volume", "Anti-Sybil & Wash-Trade Guards"]) {
+    for (const name of ["Verified uptime", "Honest volume", "Guards against wash trading"]) {
       await mechanics.getByRole("heading", { name, exact: true }).waitFor();
     }
     await page.getByText("Starcast Points track loyalty and reputation and have no monetary value.", { exact: true }).waitFor();
@@ -509,13 +742,13 @@ describe("points and selling", () => {
     const internals = /flag\.|must be an integer|quality_below_minimum|0 channels|couldn’t be loaded/;
     assert.doesNotMatch(await page.locator("body").innerText(), internals);
 
-    await page.getByRole("link", { name: "Connect & Sell", exact: true }).click();
-    const check = page.getByRole("region", { name: "Check My Seller Node" });
+    await page.goto(`${origin}/#sell`);
+    const check = page.getByRole("region", { name: "Check your node" });
     await check.getByTitle(seller, { exact: true }).click();
     await check.getByText("Epoch forfeited", { exact: true }).waitFor();
-    await check.getByText("Directory Listed: passed").waitFor();
+    await check.getByText("Listed in the directory: passed").waitFor();
     // The service knows this seller. That it forfeited the epoch is a result, not a gap.
-    await check.getByText("Points Indexed: passed").waitFor();
+    await check.getByText("Earns points: passed").waitFor();
     assert.doesNotMatch(await page.locator("body").innerText(), internals);
     // Another account still loads.
     await check.getByLabel("Stellar address or seller public key").fill(TOP_BUYER);
@@ -539,26 +772,22 @@ describe("points and selling", () => {
     assert.match((await code.textContent())!, /^curl http:\/\/127\.0\.0\.1:8787\/v1\/chat\/completions /);
     await button(page, "OpenAI SDK").click();
     await code.getByText(`model: "${MODEL}"`).waitFor();
-    await button(page, "Sell Your GPU").click();
+    await page.getByRole("link", { name: "Sell your GPU", exact: true }).click();
     await page.locator(".buyer-setup").waitFor({ state: "detached" });
     await page.locator(".seller-setup").waitFor();
   });
 
-  test("Connect & Sell fits its steps beside each other, and stacks them on a phone", async () => {
+  test("the pages for tools and for sellers fit their steps, one below the other, at each size", async () => {
     const { large } = twoSellers();
     const page = await openPage();
-    await page.goto(`${origin}/#connect`);
-    await page.getByTitle(large.signer.stellarAddress, { exact: true }).waitFor();
     const layout = () => page.evaluate(() => {
       const scroller = document.querySelector(".page-scroll")!;
       const edge = document.querySelector(".connect-page")!.getBoundingClientRect().right;
-      const boxes = (part: string) => [...document.querySelectorAll(`${part} .guide > li`)].map(step => step.getBoundingClientRect());
-      const beside = (a: DOMRect, b: DOMRect) => a.right <= b.left && Math.abs(a.top - b.top) < 1;
-      const [buyer, seller] = [boxes(".buyer-setup"), boxes(".seller-setup")];
+      const steps = [...document.querySelectorAll(".guide > li")].map(step => step.getBoundingClientRect());
       return {
-        beside: [beside(buyer[0]!, buyer[2]!), beside(seller[0]!, seller[1]!)],
-        inOrder: seller.slice(2).every((step, i) => step.top >= seller[i + 1]!.bottom),
-        sticksOut: [...document.querySelectorAll(".connect-page :is(h2, h3, p, dd, button:not(.tool-tabs *), .command, .plate)")]
+        steps: steps.length,
+        inOrder: steps.slice(1).every((step, i) => step.top >= steps[i]!.bottom && step.left === steps[i]!.left),
+        sticksOut: [...document.querySelectorAll(".connect-page :is(h1, h2, h3, p, dd, button:not(.tool-tabs *), .command, .panel)")]
           .filter(element => element.getBoundingClientRect().right > edge + 1).map(element => element.textContent),
         sideways: scroller.scrollWidth > scroller.clientWidth,
         cutOff: [...document.querySelectorAll(".revenue dd")].filter(value => {
@@ -567,31 +796,32 @@ describe("points and selling", () => {
           return text.getBoundingClientRect().right > value.closest(".revenue")!.getBoundingClientRect().right + 1;
         }).map(value => value.textContent),
         labelHeights: new Set([...document.querySelectorAll(".earnings-fields label > span:first-child")].map(label => label.getBoundingClientRect().height)).size,
-        screens: scroller.scrollHeight / scroller.clientHeight,
       };
     });
-    const sizes = [[1680, 930], [1280, 800], [1180, 800], [1120, 800], [1100, 800], [1024, 768], [390, 844], [340, 700]] as const;
-    const check = async () => {
+    const sizes = [[1680, 930], [1280, 800], [1100, 800], [1024, 768], [780, 800], [390, 844], [340, 700]] as const;
+    const check = async (labelHeights: number) => {
       for (const [width, height] of sizes) {
         await page.setViewportSize({ width, height });
-        const { screens, ...rest } = await layout();
-        const wide = width >= 1100;
-        assert.deepEqual(rest, { beside: [wide, wide], inOrder: true, sticksOut: [], sideways: false, cutOff: [], labelHeights: 1 }, `${width} x ${height}`);
-        if (width === 1680) assert.ok(screens < 1.5, `${screens} screens`);
+        assert.deepEqual(await layout(), { steps: 3, inOrder: true, sticksOut: [], sideways: false, cutOff: [], labelHeights }, `${width} x ${height}`);
       }
     };
-    await check();
+    await page.goto(`${origin}/#connect`);
+    await page.getByRole("combobox", { name: "Model" }).getByRole("option", { name: LARGE }).waitFor({ state: "attached" });
+    await check(0);
+    await page.goto(`${origin}/#sell`);
+    await page.getByTitle(large.signer.stellarAddress, { exact: true }).waitFor();
+    await check(1);
     // The largest numbers that the fields take.
     for (const [label, value] of [["Input price", "1000"], ["Output price", "1000"], ["Daily volume", "100000"]] as const) {
       await page.getByLabel(label).fill(value);
     }
-    await check();
+    await check(1);
   });
 
   test("the earnings estimator calculates live and writes the command", async () => {
     twoSellers();
     const page = await openPage();
-    await page.goto(`${origin}/#connect`);
+    await page.goto(`${origin}/#sell`);
     const estimator = page.getByRole("region", { name: "Earnings estimator" });
     const command = estimator.locator(".command code");
     await field(estimator, "Per month").getByText("7.02 USDC").waitFor();
@@ -615,11 +845,11 @@ describe("points and selling", () => {
     const { large } = twoSellers();
     const plain = net.addSeller({ encrypts: false });
     const page = await openPage();
-    await page.goto(`${origin}/#connect`);
-    const check = page.getByRole("region", { name: "Check My Seller Node" });
+    await page.goto(`${origin}/#sell`);
+    const check = page.getByRole("region", { name: "Check your node" });
     const results = check.getByRole("list", { name: "Diagnostics" }).getByRole("listitem");
     await check.getByTitle(large.signer.stellarAddress, { exact: true }).click();
-    for (const name of ["Directory Listed", "E2EE Key Verified", "Secret-Shopper Probe", "Points Indexed"]) {
+    for (const name of ["Listed in the directory", "Encryption key verified", "Passes test requests", "Earns points"]) {
       await results.getByText(`${name}: passed`).waitFor();
     }
     await check.getByRole("heading", { name: LARGE }).waitFor();
@@ -627,11 +857,11 @@ describe("points and selling", () => {
     assert.ok(!(await check.innerText()).includes("micro_channel_spam"));
 
     await check.getByTitle(plain.signer.stellarAddress, { exact: true }).click();
-    await results.getByText("E2EE Key Verified: failed").waitFor();
+    await results.getByText("Encryption key verified: failed").waitFor();
     const input = check.getByLabel("Stellar address or seller public key");
     await input.fill(TOP_SELLER);
     await button(check, "Check").click();
-    await results.getByText("Directory Listed: failed").waitFor();
+    await results.getByText("Listed in the directory: failed").waitFor();
     await input.fill("not an address");
     await button(check, "Check").click();
     await check.getByText("Enter a Stellar G address or a 64-character public key in hex.").waitFor();

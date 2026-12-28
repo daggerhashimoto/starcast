@@ -1,25 +1,24 @@
 import { type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { ChatMessage, DirectoryHook, FreeRelayHook, V2ChatHook, VaultHook, WalletHook } from "../hooks/index.js";
-import { composeMessage } from "../lib/attachments.js";
+import type { ChatMessage, DirectoryHook, FreeRelayHook, RelayModel, V2ChatHook, VaultHook, WalletHook } from "../hooks/index.js";
+import { type Attachment, composeMessage } from "../lib/attachments.js";
 import { utf8Length } from "../lib/bytes.js";
 import { estimateInputTokens } from "../lib/metering.js";
 import { AttachButton, DropZone, FileTray } from "./Attachments.js";
 import { Backdrop } from "./Backdrop.js";
 import type { Telemetry } from "./fleet.js";
-import { amount, estimate, number, plural } from "./format.js";
+import { amount, number, plural } from "./format.js";
 import { EffortPicker } from "./EffortPicker.js";
-import { FreeStart } from "./FreeStart.js";
-import { History, HistoryRail } from "./History.js";
-import { LiveStrip } from "./LiveStrip.js";
+import { History } from "./History.js";
 import { Messages } from "./Messages.js";
 import { hasEncrypted, ModelPicker, PLAINTEXT_HANDOFF } from "./ModelPicker.js";
 import { usePreference } from "./preference.js";
-import { needsSetup, Quickstart } from "./Quickstart.js";
+import { needsSetup, Start } from "./Quickstart.js";
 import { billedMessages } from "./Receipts.js";
-import { daily, RELAY_LABEL } from "./relayWords.js";
+import { RELAY_LABEL } from "./relayWords.js";
+import { useRestoring } from "./restoring.js";
 import { sendLight } from "./ribbonLight.js";
 import { Icon } from "./StarcastIcon.js";
-import { Drawer, Kite, Money, Notice, Spinner } from "./ui.js";
+import { Drawer, Money, Notice, Spinner } from "./ui.js";
 import { SearchToggle } from "./WebSearch.js";
 
 interface ChatProps {
@@ -36,33 +35,123 @@ interface ChatProps {
   openReceipts: (id?: string) => void;
 }
 
+/**
+ * A message whose writer pressed Enter and then chose how to send it. It goes out by itself once that way
+ * is open, but only as it was written and only that way: any change to either calls it off.
+ */
+interface Waiting {
+  chatId: string | null;
+  text: string;
+  files: readonly Attachment[];
+  /** The relay model that was chosen, or null for an encrypted seller. */
+  relayModel: string | null;
+}
+
 export function Chat({ visible, covered, chat, vault, wallet, relay, directory, telemetry, openVault, openReceipts }: ChatProps) {
   const [showHistory, setShowHistory] = useState(false);
   const [rail, setRail] = usePreference("sidebar", ["open", "folded"]);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [showLatest, setShowLatest] = useState(false);
+  const [asked, setAsked] = useState(false);
+  const [waiting, setWaiting] = useState<Waiting | null>(null);
+  /** The demo wallet was started on this page, so its setup does not end the first visit. */
+  const [startedDemo, setStartedDemo] = useState(false);
   const scroll = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const follow = useRef(true);
+  const foot = useRef<HTMLDivElement>(null);
+  /** Where the message box stood when the first message left it. */
+  const footTop = useRef<number | null>(null);
+  /** A message that had to wait is on its way, and not in the chat yet. */
+  const [isLeaving, setIsLeaving] = useState(false);
+  /** The wallet only says that it is connecting a moment after it was asked to. */
+  const isStarting = useRef(false);
   const draftId = chat.activeChatId ?? "new";
   const text = drafts[draftId] ?? "";
+  const { files, reading } = chat.tray;
   const empty = chat.messages.length === 0;
-  const setup = needsSetup(wallet);
-  const bills = billedMessages(chat.messages);
-  const lastCost = bills.at(-1)?.receipt.turnCostUsdc;
-  const total = bills.reduce((sum, m) => sum + m.receipt.turnCostUsdc, 0);
+  const mustChoose = needsSetup(wallet) && !chat.usesRelay;
+  const isRestoring = useRestoring(chat.chats.length > 0, !!wallet.active || !!wallet.error || wallet.isDemoUnreadable);
+  /**
+   * Nobody has ever chatted here. Later visits get right to the message box. The page stays as it is while a
+   * first message waits for the wallet and goes out, so that the box does not leave its place and come back.
+   */
+  const isFirstVisit = !isRestoring && empty && (mustChoose || !!waiting || isLeaving) && chat.chats.length === 0 && (startedDemo || !wallet.hasDemoWallet);
+  const total = billedMessages(chat.messages).reduce((sum, m) => sum + m.receipt.turnCostUsdc, 0);
+  const isPlaintext = !!chat.selectedOffering && !chat.e2eeActive && !chat.requireE2ee;
+
+  /** Before the listings are there, the setting already says whether anything could go out unencrypted. */
+  const isPrivate = chat.selectedOffering ? chat.e2eeActive : chat.requireE2ee;
+
+  const hasContent = !!text.trim() || files.length > 0;
+  const isReady = chat.usesRelay || (!needsSetup(wallet) && !!chat.selectedOffering?.isReachable);
+  const canSend = chat.canSend && isReady && reading.length === 0 && hasContent;
 
   function setText(value: string) {
     setDrafts(old => ({ ...old, [draftId]: value }));
   }
-  function draft({ text: value, attachments = [] }: ChatMessage) {
-    sendLight(0.9);
-    setText(value);
-    chat.setFiles(attachments);
+  function wait(relayModel: string | null) {
+    setWaiting({ chatId: chat.activeChatId, text, files, relayModel });
+  }
+  function send() {
+    if (!canSend) {
+      if (!mustChoose || !hasContent || waiting) return;
+      // Never in silence, and never with a choice made for them. Who watches the demo wallet being set up has made it.
+      if (!wallet.isConnecting) setAsked(true);
+      else if (wallet.demoProvisionStep !== "idle") wait(null);
+      return;
+    }
+    setAsked(false);
+    setWaiting(null);
+    sendLight(1);
+    if (empty) footTop.current = foot.current?.getBoundingClientRect().top ?? null;
+    setIsLeaving(!!waiting);
+    follow.current = true;
+    latest();
+    void chat.sendMessage(text).finally(() => {
+      // If nothing went out, nothing moves later either.
+      footTop.current = null;
+      setIsLeaving(false);
+    });
+    setText("");
     input.current?.focus();
   }
-  function chooseFree(id: string) {
-    chat.selectModel(id);
+  function choose(relayModel: string | null) {
+    chat.selectModel(relayModel);
+    if (asked && hasContent) wait(relayModel);
+    setAsked(false);
+    input.current?.focus();
+  }
+  function chooseFree(model: RelayModel) {
+    choose(model.id);
+  }
+  function chooseDemo() {
+    setStartedDemo(true);
+    isStarting.current = true;
+    choose(null);
+    void wallet.startDemo().then(isReady => {
+      isStarting.current = false;
+      if (!isReady) setWaiting(old => old?.relayModel ? old : null);
+    });
+  }
+  function chooseFreighter() {
+    // It may still need a deposit, which can take any time. So its first message is sent by hand.
+    setAsked(false);
+    void wallet.connectFreighter();
+  }
+  useEffect(() => {
+    if (!waiting) return;
+    const isSame = waiting.chatId === chat.activeChatId && waiting.text === text && waiting.files === files &&
+      (waiting.relayModel ? chat.relayModel?.id === waiting.relayModel : !chat.usesRelay && chat.e2eeActive);
+    // The relay answers now or not at all. A wallet takes its time, unless its setup has stopped.
+    const isStuck = waiting.relayModel ? !canSend : needsSetup(wallet) ? !wallet.isConnecting && !isStarting.current : !!vault.error;
+    if (isSame && canSend) send();
+    else if (!isSame || isStuck) setWaiting(null);
+  });
+
+  function draft({ text: value, attachments = [] }: ChatMessage) {
+    setText(value);
+    chat.setFiles(attachments);
     input.current?.focus();
   }
   function attach(files: readonly File[]) {
@@ -75,6 +164,14 @@ export function Chat({ visible, covered, chat, vault, wallet, relay, directory, 
     follow.current = true;
     setShowLatest(false);
   }
+  useLayoutEffect(() => {
+    // The box goes to the foot of the page with the first message, and is seen going there.
+    const [el, from] = [foot.current, footTop.current];
+    footTop.current = null;
+    if (!el || from === null || empty || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const way = from - el.getBoundingClientRect().top;
+    if (Math.abs(way) > 1) el.animate([{ transform: `translateY(${way}px)` }, { transform: "none" }], { duration: 320, easing: "cubic-bezier(.2, .78, .2, 1)" });
+  }, [empty]);
   useLayoutEffect(() => {
     if (!visible) setShowHistory(false);
     else if (!empty) latest();
@@ -93,6 +190,7 @@ export function Chat({ visible, covered, chat, vault, wallet, relay, directory, 
 
   function newChat() {
     setShowHistory(false);
+    setAsked(false);
     if (!chat.activeChatId) {
       setText("");
       chat.setFiles([]);
@@ -101,42 +199,43 @@ export function Chat({ visible, covered, chat, vault, wallet, relay, directory, 
     input.current?.focus();
   }
   const history = (collapse?: () => void) => (
-    <History chat={chat} vault={vault} newChat={newChat} collapse={collapse}
-      onSelect={id => { chat.selectChat(id); setShowHistory(false); }}
-      openVault={() => { setShowHistory(false); openVault(); }} />
+    <History chat={chat} newChat={newChat} collapse={collapse} onSelect={id => { chat.selectChat(id); setShowHistory(false); }} />
   );
-  const promise = chat.usesRelay ?
-    `${chat.relayModel?.name ?? "This model"} costs nothing: ${daily(chat.relayModel?.guest ?? null).toLowerCase()}. Starcast’s relay can read what you send, so keep private things for an encrypted GPU.` :
-    chat.requireE2ee || chat.e2eeActive || !chat.selectedOffering ?
-    "This browser encrypts every message for the GPU that answers, and you pay per token in Testnet USDC." :
-    "This model takes plaintext, so the directory between you and the seller can read your messages.";
+  const start = (
+    <Start wallet={wallet} relay={relay} asked={asked} free={chooseFree} demo={chooseDemo} freighter={chooseFreighter} />
+  );
 
   return (
-    <section className="chat" aria-label="Chat" hidden={!visible} data-sidebar={rail}>
-      <aside className="desktop-rail" aria-label="Chat history">
-        {rail === "open" ? history(() => setRail("folded")) :
-          <HistoryRail chat={chat} newChat={newChat} openVault={openVault} expand={() => setRail("open")} />}
-      </aside>
+    <section className="chat" aria-label="Chat" hidden={!visible} data-sidebar={rail} data-restoring={isRestoring}>
+      {rail === "open" && <aside className="desktop-rail" aria-label="Chat history">{history(() => setRail("folded"))}</aside>}
       {showHistory && (
-        <Drawer title="Chat history" side="left" onClose={() => setShowHistory(false)}>{history()}</Drawer>
+        <Drawer title="Chats" side="left" onClose={() => setShowHistory(false)}>{history()}</Drawer>
       )}
-      <div className="conversation">
-        {empty && <Backdrop paused={!visible || covered || showHistory} />}
-        <div className="chat-head">
-          <button type="button" aria-label="Open chat history" className="icon-btn show-history"
-            aria-haspopup="dialog" onClick={() => setShowHistory(true)}><Icon name="sidebar" size={18} /></button>
-          <button type="button" className="cost-button" data-billed={lastCost !== undefined}
-            aria-label="Receipts & Channels" aria-haspopup="dialog"
-            title={`Last turn ${amount(lastCost ?? 0)} USDC · Thread ${amount(total)} USDC · ${plural(vault.activeChannels, "open channel")}`}
-            onClick={() => openReceipts()}>
-            <Icon name="voucher" size={16} />
-            <span className="cost-label">Receipts</span>
-            {total > 0 && <span className="cost-total mono"><Money value={amount(total)} /> <span>USDC</span></span>}
-            {vault.activeChannels > 0 && (
-              <span className="channel-count"><span className="dot" />{plural(vault.activeChannels, "channel")}</span>
-            )}
-          </button>
-        </div>
+      <div className="conversation" data-empty={empty}>
+        {isFirstVisit && <Backdrop paused={!visible || covered || showHistory} />}
+        <header className="chat-head">
+          <button type="button" aria-label="Open chat history" title="Chats" className="icon-btn show-history"
+            aria-haspopup="dialog" onClick={() => setShowHistory(true)}><Icon name="sidebar" size={17} /></button>
+          {rail === "folded" && (
+            <button type="button" className="icon-btn unfold" aria-label="Expand sidebar" title="Expand sidebar" onClick={() => setRail("open")}>
+              <Icon name="sidebar" size={17} /></button>
+          )}
+          <button type="button" className="icon-btn head-new" aria-label="New chat" title="New chat" onClick={newChat}>
+            <Icon name="compose" size={17} /></button>
+          {!empty && <h1 className="truncate" title={chat.activeChat?.title}>{chat.activeChat?.title}</h1>}
+          {/* The message box says this too, but not while a reply comes in. */}
+          {!empty && (chat.usesRelay || isPlaintext) && (
+            <span className="head-reader inline warning"><Icon name={chat.usesRelay ? "relay" : "exposed"} size={14} />
+              {chat.usesRelay ? RELAY_LABEL : "Plaintext"}</span>
+          )}
+          {(wallet.active || total > 0 || vault.activeChannels > 0) && (
+            <button type="button" className="cost-button" aria-haspopup="dialog"
+              title={`Receipts & channels · ${plural(vault.activeChannels, "open channel")}`} onClick={() => openReceipts()}>
+              {total > 0 && <span><Money value={amount(total)} /> USDC</span>}
+              <span className={total > 0 ? "sr-only" : ""}>Receipts</span>
+            </button>
+          )}
+        </header>
         {directory.error && (
           <div className="directory-warning" role="alert">
             <span>{directory.offerings.length ? "Showing the last verified models." : "Model directory unavailable."}</span>
@@ -145,36 +244,45 @@ export function Chat({ visible, covered, chat, vault, wallet, relay, directory, 
             </button>
           </div>
         )}
-        {!empty && <LiveStrip chat={chat} />}
-        <div className="transcript" ref={scroll} data-streaming={!empty && chat.isStreaming && chat.streamingChatId === chat.activeChatId} onScroll={event => {
+        <div className="transcript" ref={scroll} onScroll={event => {
           const el = event.currentTarget;
           follow.current = el.scrollHeight - el.clientHeight - el.scrollTop < 64;
           setShowLatest(!follow.current);
         }}>
           {empty ? (
             <div className="welcome">
-              <div className="hero">
-                <h1>{chat.usesRelay ? <>Free replies, <em>no&nbsp;wallet needed</em></> : <>Private intelligence, <em>verified per&nbsp;token</em></>}<Kite /></h1>
-                <p>{promise}</p>
-                {/* Who asks for a private chat does not mean the relay. */}
-                {setup && <Quickstart wallet={wallet} onStart={chat.usesRelay ? () => chat.selectModel(null) : undefined} />}
-                {setup && !wallet.active && !wallet.isConnecting && !chat.usesRelay && <FreeStart relay={relay} choose={chooseFree} />}
+              <div className="hero" data-first={isFirstVisit}>
+                {isFirstVisit ? (
+                  <>
+                    <h1>Private intelligence, verified per&nbsp;token</h1>
+                    <p>Chat with open models on independent GPUs, and pay only for the tokens you use.</p>
+                  </>
+                ) : (
+                  <>
+                    <h1>{chat.usesRelay ? "Ask anything, for free" : isPrivate ? "Ask anything, in private" : "Ask anything"}</h1>
+                    {chat.usesRelay ? (
+                      <p>Starcast’s relay can read what you send here. <button type="button" className="text-link"
+                        onClick={() => { chat.selectModel(null); input.current?.focus(); }}>Chat privately instead</button></p>
+                    ) : isPlaintext && <p>This model takes plaintext, so the directory between you and the seller can read your messages.</p>}
+                  </>
+                )}
+                {mustChoose && start}
               </div>
             </div>
           ) : (
             <Messages chat={chat} draft={draft} openReceipts={openReceipts} openVault={openVault} />
           )}
         </div>
-        <div className="composer-area">
+        <div className="composer-area" ref={foot}>
           {!empty && showLatest && (
             <button type="button" className="jump-latest" onClick={latest} aria-label="Jump to latest"><Icon name="down" size={16} /></button>
           )}
           {!chat.isSaved && <Notice tone="warning">This browser couldn’t save the latest changes. Copy anything you need before leaving.</Notice>}
-          {!empty && setup && !chat.usesRelay && <Quickstart wallet={wallet} compact openVault={openVault} />}
+          {!empty && mustChoose && start}
           <Composer chat={chat} wallet={wallet} vault={vault} relay={relay} directory={directory} telemetry={telemetry} visible={visible}
-            input={input} text={text} setText={setText} attach={attach}
-            openReceipts={openReceipts}
-            openVault={openVault} onSend={() => { follow.current = true; latest(); }} />
+            input={input} text={text} setText={value => { setAsked(false); setText(value); }} attach={attach} canSend={canSend}
+            mustChoose={mustChoose} asked={asked} isWaiting={waiting !== null} hasContent={hasContent} send={send}
+            openReceipts={openReceipts} openVault={openVault} />
         </div>
       </div>
       {visible && !covered && !showHistory && <DropZone attach={attach} />}
@@ -187,10 +295,20 @@ interface ComposerProps extends Pick<ChatProps, "chat" | "vault" | "wallet" | "r
   text: string;
   setText: (value: string) => void;
   attach: (files: readonly File[]) => void;
-  onSend: () => void;
+  send: () => void;
+  canSend: boolean;
+  hasContent: boolean;
+  /** There is no wallet, and the free relay was not chosen either. */
+  mustChoose: boolean;
+  /** Somebody tried to send in spite of that. */
+  asked: boolean;
+  /** The message goes out by itself once the wallet is ready. */
+  isWaiting: boolean;
 }
 
-function Composer({ chat, wallet, vault, relay, directory, telemetry, openVault, openReceipts, visible, input, text, setText, attach, onSend }: ComposerProps) {
+function Composer(props: ComposerProps) {
+  const { chat, wallet, relay, directory, telemetry, openVault, openReceipts, visible, input, text, setText, attach } = props;
+  const { canSend, hasContent, mustChoose, isWaiting, send } = props;
   useLayoutEffect(() => {
     const el = input.current;
     if (!visible || !el) return;
@@ -204,21 +322,10 @@ function Composer({ chat, wallet, vault, relay, directory, telemetry, openVault,
     return () => window.removeEventListener("resize", fit);
   }, [visible, text, input]);
 
-  const { files, reading } = chat.tray;
   const isPlaintext = !!chat.selectedOffering && !chat.e2eeActive && !chat.requireE2ee;
-  const isReady = chat.usesRelay || (!needsSetup(wallet) && !!chat.selectedOffering?.isReachable);
-  const canSend = chat.canSend && isReady && reading.length === 0 && (!!text.trim() || files.length > 0);
-  function send() {
-    if (!canSend) return;
-    sendLight(1);
-    onSend();
-    void chat.sendMessage(text);
-    setText("");
-    input.current?.focus();
-  }
   return (
     <>
-      <form className="composer sc-glass" onSubmit={event => { event.preventDefault(); send(); }}>
+      <form className="composer" onSubmit={event => { event.preventDefault(); send(); }}>
         {isPlaintext && hasEncrypted(chat) && <p className="file-note warning" role="status"><Icon name="exposed" size={13} />{PLAINTEXT_HANDOFF}</p>}
         <FileTray chat={chat} />
         <textarea aria-label="Message" ref={input} rows={1} dir="auto" placeholder="Message Starcast…"
@@ -242,13 +349,13 @@ function Composer({ chat, wallet, vault, relay, directory, telemetry, openVault,
             <SearchToggle chat={chat} relay={relay} />
           </div>
           {chat.usesRelay && !chat.isStreaming ? <RelayStatus chat={chat} relay={relay} openVault={openVault} /> :
-            <SendStatus chat={chat} wallet={wallet} vault={vault} openVault={openVault} />}
+            <SendStatus {...props} />}
           {chat.isStreaming ? (
             <button type="button" className="send stop" aria-label="Stop" title="Stop generation"
               onClick={chat.stopGeneration}><Icon name="stop" size={17} /></button>
           ) : (
-            <button type="submit" aria-label="Send" className="send" disabled={!canSend}
-              title={isReady || !needsSetup(wallet) ? "Send message" : "Connect a wallet to send"}>
+            <button type="submit" aria-label="Send" className="send" disabled={!canSend && !(mustChoose && hasContent && !isWaiting)}
+              title={mustChoose && !wallet.isConnecting ? "Choose how to send it" : "Send message"}>
               <Icon name="send" size={18} />
             </button>
           )}
@@ -256,7 +363,7 @@ function Composer({ chat, wallet, vault, relay, directory, telemetry, openVault,
       </form>
       <div className="composer-foot">
         <div className="composer-notes">
-          <span>{chat.keepsHistory ? "Chat history stays in this browser." : "Chats aren’t saved and end with this page."}</span>
+          {!chat.keepsHistory && <span>Chats aren’t saved and end with this page.</span>}
           {wallet.mode === "freighter" && (
             <button type="button" className="text-link" onClick={() => openReceipts()}>
               Settle Freighter channels before disconnecting or reloading.
@@ -274,7 +381,7 @@ function RepliesLeft({ chat: { relayModel }, relay }: Pick<ComposerProps, "chat"
   const quota = relayModel && relay.quota(relayModel);
   if (!allowance || !quota) return null;
   return (
-    <span className="draft-cost mono" title={`Free replies from ${relayModel.name} today. They start again at midnight UTC.`}>
+    <span className="draft-cost" title={`Free replies from ${relayModel.name} today. They start again at midnight UTC.`}>
       {number(quota.turnsLeft)}/{number(allowance.dailyTurns)} free replies left
     </span>
   );
@@ -284,11 +391,10 @@ function DraftCost({ chat: { selectedOffering: item, tray }, text }: Pick<Compos
   const draft = composeMessage(text.trim(), tray.files);
   if (!draft || !item) return null;
   const tokens = estimateInputTokens(utf8Length(draft));
-  // One nanodollar is a thousandth of a micro-USDC.
-  const micro = (tokens * item.offering.pricing_nusd.input) / 1_000;
+  const usdc = (tokens * item.offering.pricing_nusd.input) / 1_000_000_000;
   return (
-    <span className="draft-cost mono" title="An estimate for this draft alone. Earlier messages and the reply are billed too.">
-      ≈ {number(tokens)} tokens · {estimate(micro)} µUSDC
+    <span className="draft-cost" title="An estimate for this draft alone. Earlier messages and the reply are billed too.">
+      ≈ {plural(tokens, "token")} · <Money value={usdc > 0 ? usdc.toFixed(9).replace(/0+$/, "") : "0.00"} /> USDC
     </span>
   );
 }
@@ -311,7 +417,7 @@ function RelayStatus({ chat, relay, openVault }: Pick<ComposerProps, "chat" | "r
   );
 }
 
-function SendStatus({ chat, wallet, vault, openVault }: Pick<ChatProps, "chat" | "wallet" | "vault" | "openVault">) {
+function SendStatus({ chat, wallet, vault, openVault, mustChoose, asked, isWaiting }: ComposerProps) {
   const [ready, setReady] = useState(false);
   const wasConnecting = useRef(false);
   useEffect(() => {
@@ -331,26 +437,23 @@ function SendStatus({ chat, wallet, vault, openVault }: Pick<ChatProps, "chat" |
     <button type="button" className="text-link" onClick={() => chat.streamingChatId && chat.selectChat(chat.streamingChatId)}>
       View streaming chat
     </button>;
-  // An empty chat has the setup itself above the message box.
-  if (needsSetup(wallet)) return chat.messages.length > 0 && (
-    <button type="button" className="text-link" onClick={openVault}>
-      {wallet.isConnecting ? <><Spinner />Setting up wallet…</> : <><Icon name="wallet" size={16} />{wallet.active ? "Finish wallet setup" : "Connect a wallet to send"}</>}
-    </button>
-  );
+  if (isWaiting) return <span className="inline" role="status"><Spinner />Sends once your wallet is ready</span>;
+  // The setup itself is above the message box.
+  if (mustChoose) return asked && <span className="inline warning" role="alert">{wallet.active ? "Finish the wallet setup to send" : "Choose how to send it"}</span>;
   switch (chat.blockedBy) {
     case "settling": return <span className="inline"><Spinner />Settling channels…</span>;
     case "no_model": return <a className="text-link" href="#models">Choose an available model <Icon name="launch" size={14} /></a>;
     case "seller_unreachable": return <a className="text-link warning" href="#models">Seller unreachable · Choose another</a>;
-    case "e2ee_unavailable": return <a className="text-link warning" href="#models">E2EE unavailable · Choose an encrypted model</a>;
+    case "e2ee_unavailable": return <a className="text-link warning" href="#models">Not encrypted · Choose an encrypted model</a>;
     case "no_deposit": return <button type="button" className="text-link" onClick={openVault}>Deposit USDC to chat</button>;
     case "not_approved": return (
       <button type="button" className="text-link" disabled={!!vault.pending} onClick={openVault}>
-        {vault.pending === "approve" ? "Approving…" : "Approve session in vault"}
+        {vault.pending === "approve" ? "Approving…" : "Approve this session"}
       </button>
     );
   }
-  if (ready) return <span className="inline positive quiet" role="status" title="Demo wallet ready"><Icon name="check" size={14} /><span>Demo wallet ready</span></span>;
-  if (vault.error) return <button type="button" className="text-link warning" onClick={openVault}>Check vault status</button>;
+  if (ready) return <span className="inline positive quiet" role="status" title="Wallet ready"><Icon name="check" size={14} /><span>Wallet ready</span></span>;
+  if (vault.error) return <button type="button" className="text-link warning" onClick={openVault}>Check wallet status</button>;
   return chat.e2eeActive ? <span className="inline positive quiet" title="End-to-end encrypted"><Icon name="guard" size={15} /><span>End-to-end encrypted</span></span> :
     <span className="inline warning"><Icon name="exposed" size={15} />Plaintext · Messages are unencrypted</span>;
 }

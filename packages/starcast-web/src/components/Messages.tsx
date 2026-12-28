@@ -4,15 +4,13 @@ import type { WebSource } from "../lib/web_search.js";
 import { seconds, useNow } from "./clock.js";
 import { ErrorBoundary } from "./ErrorBoundary.js";
 import { FileChips } from "./Attachments.js";
-import { amount, number, plural, shorten } from "./format.js";
-import { liveTokens } from "./LiveStrip.js";
+import { amount, number, plural } from "./format.js";
 import { needsPlainText } from "./markdownGuard.js";
 import { PlainText } from "./PlainText.js";
 import { Sources } from "./Sources.js";
-import { Icon, Star } from "./StarcastIcon.js";
+import { Icon } from "./StarcastIcon.js";
 import { ThinkingBlock } from "./ThinkingBlock.js";
-import { TokenRibbon } from "./TokenRibbon.js";
-import { CopyButton, Encryption, Money, Notice, RelayBadge, Spinner } from "./ui.js";
+import { CopyButton, Money, Notice, RelayBadge, Seal, Spinner } from "./ui.js";
 import { SearchActivity } from "./WebSearch.js";
 
 const NO_SOURCES: WebSource[] = [];
@@ -35,7 +33,7 @@ export function Messages({ chat, openReceipts, openVault, draft }: MessagesProps
           {message.role === "user" ? (
             <div className="user-turn">
               {message.attachments && <ul className="file-chips" aria-label="Attached files"><FileChips files={message.attachments} /></ul>}
-              {message.text && <div className="user-text cut" dir="auto">{message.text}</div>}
+              {message.text && <div className="user-text" dir="auto">{message.text}</div>}
             </div>
           ) :
             <>
@@ -55,18 +53,19 @@ export function Messages({ chat, openReceipts, openVault, draft }: MessagesProps
                   )}
                 </Notice>
               )}
-              {message.relay && message.status !== "streaming" && <RelayPill message={message} openReceipts={openReceipts} />}
-              {message.receipt && (
-                <button type="button" className="receipt-pill cut" onClick={() => openReceipts(message.id)}
-                  aria-label={`Inspect receipt for ${amount(message.receipt.turnCostUsdc)} USDC`}>
-                  <TokenRibbon done />
-                  <strong><Money value={amount(message.receipt.turnCostUsdc)} /> USDC</strong>
-                  <span className="receipt-summary">
-                    <span>{number(Object.values(message.receipt.usage).reduce((a, b) => a + b, 0))} tokens</span>
-                    <span className="mono">{shorten(message.receipt.receiptHash, 6, 4)}</span>
-                  </span>
-                  <Encryption active={message.encrypted} /><Icon name="down" size={13} className="next" />
-                </button>
+              {message.status !== "streaming" && (message.text || message.relay || message.receipt) && (
+                <div className="answer-foot">
+                  {message.text && <CopyButton value={message.text} label="reply" />}
+                  {message.relay && <RelayPill message={message} openReceipts={openReceipts} />}
+                  {message.receipt && (
+                    <button type="button" className="receipt-pill" onClick={() => openReceipts(message.id)} title="Open the signed receipt"
+                      aria-label={`Inspect receipt for ${amount(message.receipt.turnCostUsdc)} USDC`}>
+                      <Seal encrypted={message.encrypted} />
+                      <span><Money value={amount(message.receipt.turnCostUsdc)} /> USDC</span>
+                      <span>{plural(Object.values(message.receipt.usage).reduce((a, b) => a + b, 0), "token")}</span>
+                    </button>
+                  )}
+                </div>
               )}
             </>
           }
@@ -78,22 +77,19 @@ export function Messages({ chat, openReceipts, openVault, draft }: MessagesProps
 
 /** In the place of a receipt. Nothing was paid, and the relay signs nothing. */
 function RelayPill({ message: { id, relay, sources }, openReceipts }: { message: ChatMessage; openReceipts: (id: string) => void }) {
-  if (!relay?.responseHash) return <p className="message-note"><RelayBadge /></p>;
+  if (!relay?.responseHash) return <RelayBadge />;
   return (
-    <button type="button" className="receipt-pill relay-pill cut" onClick={() => openReceipts(id)} aria-label="Inspect free reply">
+    <button type="button" className="receipt-pill relay-pill" onClick={() => openReceipts(id)} aria-label="Inspect free reply">
       <RelayBadge />
-      <span className="receipt-summary">
-        <span>{plural(relay.tokens, "token")}</span>
-        {relay.tokensPerSec !== null && <span className="relay-speed">{number(Math.round(relay.tokensPerSec))} tok/s</span>}
-        {sources && <span>{plural(sources.length, "source")}</span>}
-      </span>
-      <Icon name="down" size={13} className="next" />
+      <span>{plural(relay.tokens, "token")}</span>
+      {relay.tokensPerSec !== null && <span className="relay-speed">{number(Math.round(relay.tokensPerSec))} tok/s</span>}
+      {sources && <span>{plural(sources.length, "source")}</span>}
     </button>
   );
 }
 
-/** Tokens that one stroke of the ribbon stands for. */
-const TOKENS_PER_STROKE = 4;
+/** About right for English and code. The receipt has the exact count. */
+const CHARS_PER_TOKEN = 4;
 /** Nanodollars in a USDC. */
 const NANO = 1_000_000_000;
 
@@ -103,17 +99,15 @@ function Elapsed({ since }: { since: number }) {
 
 /** What the reply comes to so far. The receipt that takes its place has the signed numbers. */
 function LiveMeter({ message, nusdPerToken }: { message: ChatMessage; nusdPerToken: number | null }) {
-  const tokens = message.relay?.tokens ?? liveTokens(message);
+  const tokens = message.relay?.tokens ?? Math.round((message.text.length + message.reasoning.length) / CHARS_PER_TOKEN);
   if (tokens === 0) return <span role="status" className="inline message-note"><Spinner />Generating…</span>;
   return (
     <div className="meter" title={message.relay ? "Free" : "Estimated from the length of the reply so far. Your input is billed too."}>
+      <span className="dot busy" />
       <span className="sr-only" role="status">Generating…</span>
-      <span className="meter-text">
-        {nusdPerToken !== null &&
-          <strong><Money value={((tokens * nusdPerToken) / NANO).toFixed(7)} /> <small>USDC</small></strong>}
-        <span className="meter-note">{message.relay ? "" : "≈ "}{plural(tokens, "token")} · <Elapsed since={message.createdAt} /></span>
-      </span>
-      <TokenRibbon drawn={Math.ceil(tokens / TOKENS_PER_STROKE)} />
+      {nusdPerToken !== null && <span><Money value={((tokens * nusdPerToken) / NANO).toFixed(7)} /> USDC</span>}
+      <span>{message.relay ? "" : "≈ "}{plural(tokens, "token")}</span>
+      <span><Elapsed since={message.createdAt} /></span>
     </div>
   );
 }
@@ -124,10 +118,7 @@ const Answer = memo(function Answer({ message }: { message: ChatMessage }) {
   const plain = <PlainText text={text} className="plain-text" />;
   return (
     <>
-      <div className="answer-head">
-        <Star size={19} className={streaming ? "wake" : ""} /><strong>{message.model}</strong>
-        {text && !streaming && <CopyButton value={text} label="reply" />}
-      </div>
+      <p className="answer-head">{message.model}</p>
       {omittedMessages > 0 && <p className="message-note">
         {plural(omittedMessages, "earlier message")} left out to fit this model’s context window.
       </p>}

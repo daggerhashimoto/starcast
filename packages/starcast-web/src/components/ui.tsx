@@ -1,14 +1,8 @@
 import { type CSSProperties, type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { percent, shorten } from "./format.js";
+import { shorten } from "./format.js";
 import { RELAY_LABEL } from "./relayWords.js";
-import { Icon, Star } from "./StarcastIcon.js";
-
-/** Ends a headline. */
-export const Kite = () => <span className="kite" aria-hidden="true" />;
-
-/** For a wait that has a place of its own. Small ones next to words get a `Spinner`. */
-export const Wake = ({ size = 22 }: { size?: number }) => <Star size={size} className="wake" />;
+import { Icon } from "./StarcastIcon.js";
 
 export function Spinner() {
   return <Icon name="loading" className="spin" size={16} />;
@@ -63,7 +57,7 @@ function ManualCopy({ value, label, onClose }: { value: string; label: string; o
       <h3>Copy {label}</h3>
       <p>Clipboard access is blocked. Use your device’s copy command on the selected text.</p>
       <textarea className="mono" aria-label={label} readOnly value={value} onFocus={event => event.currentTarget.select()} />
-      <button type="button" className="btn secondary" onClick={onClose}>Done</button>
+      <button type="button" className="btn" onClick={onClose}>Done</button>
     </dialog>
   );
 }
@@ -85,6 +79,12 @@ export function Encryption({ active }: { active: boolean }) {
   );
 }
 
+/** The same on a reply that has arrived: a lock is enough where all is well, and what is not gets its words. */
+export function Seal({ encrypted }: { encrypted: boolean }) {
+  return encrypted ? <span className="seal" title="End-to-end encrypted"><Icon name="guard" size={13} label="End-to-end encrypted" /></span> :
+    <Encryption active={false} />;
+}
+
 /** Never a lock: the relay reads what it is sent. */
 export function RelayBadge() {
   return (
@@ -103,12 +103,10 @@ export function Toggle({ checked, label, onChange }: { checked: boolean; label: 
   );
 }
 
-export function Refresh({ loading, refresh, label = "Refresh" }: {
-  loading: boolean; refresh: () => Promise<void>; label?: string;
-}) {
+export function Refresh({ loading, refresh }: { loading: boolean; refresh: () => Promise<void> }) {
   return (
-    <button type="button" className="btn secondary compact" disabled={loading} onClick={() => void refresh()}>
-      <Icon name="refresh" size={14} className={loading ? "spin" : ""} />{label}
+    <button type="button" className="icon-btn" disabled={loading} aria-label="Refresh" title="Refresh" onClick={() => void refresh()}>
+      <Icon name="refresh" size={16} className={loading ? "spin" : ""} />
     </button>
   );
 }
@@ -128,34 +126,11 @@ export function Money({ value }: { value: string }) {
 }
 
 /** `share` is 0 to 1. The number stands next to it in words, so this is only for the eye. */
-export function Bar({ share, tone = "" }: { share: number; tone?: "" | "amber" | "hatched" }) {
+export function Bar({ share, tone = "" }: { share: number; tone?: "" | "neutral" }) {
   return (
     <span className={`bar ${tone}`} aria-hidden="true">
       <span style={{ width: `${Math.min(100, Math.max(0, share * 100))}%` }} />
     </span>
-  );
-}
-
-const gaugeTicks = Array.from({ length: 41 }, (_, i) => {
-  const angle = ((135 + i * 6.75) * Math.PI) / 180;
-  const [x, y] = [Math.cos(angle), Math.sin(angle)];
-  const inner = i % 10 ? 43.5 : 41;
-  return `M${(x * inner).toFixed(2)} ${(y * inner).toFixed(2)}L${(x * 46).toFixed(2)} ${(y * 46).toFixed(2)}`;
-}).join("");
-
-/** A dial over three quarters of a circle, from 0 to 1. */
-export function Gauge({ value, label, size = 104 }: { value: number | null | undefined; label: string; size?: number }) {
-  const circle = { r: 35, fill: "none", strokeWidth: 4, pathLength: 100, transform: "rotate(135)" };
-  const share = Math.min(1, Math.max(0, value ?? 0));
-  return (
-    <svg className="gauge" width={size} height={size} viewBox="-50 -50 100 100" role="img" data-low={value != null && value < 0.8}
-      aria-label={`${label}: ${value == null ? "not measured" : percent(value)}`}>
-      <path className="ticks" d={gaugeTicks} strokeWidth=".8" />
-      <circle className="track" {...circle} strokeDasharray="75 100" />
-      <circle className="value" {...circle} strokeDasharray="75 100" strokeDashoffset={75 * (1 - share)}
-        opacity={value == null ? 0 : 1} />
-      <text y="8.5" fontSize="25">{value == null ? "—" : Math.round(value * 100)}</text>
-    </svg>
   );
 }
 

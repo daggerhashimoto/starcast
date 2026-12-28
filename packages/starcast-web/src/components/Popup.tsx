@@ -18,7 +18,7 @@ interface PopupProps {
   children: (close: () => void) => ReactNode;
 }
 
-/** A button in the message box with a menu above it. The box clips what sticks out, so the menu is in the top layer. */
+/** A button with a menu above or below it, wherever there is more room. Nothing can clip it: it is in the top layer. */
 export function Popup({ label, className, button, buttonClass, title, disabled, rows, children }: PopupProps) {
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLDivElement>(null);
@@ -31,8 +31,11 @@ export function Popup({ label, className, button, buttonClass, title, disabled, 
     function place() {
       const button = trigger.current!.getBoundingClientRect();
       el!.style.left = `${Math.max(MARGIN, Math.min(button.left, innerWidth - el!.offsetWidth - MARGIN))}px`;
-      el!.style.bottom = `${innerHeight - button.top + GAP}px`;
-      el!.style.maxHeight = `${button.top - GAP - MARGIN}px`;
+      const above = button.top;
+      const below = innerHeight - button.bottom;
+      el!.style.bottom = above >= below ? `${innerHeight - button.top + GAP}px` : "auto";
+      el!.style.top = above >= below ? "auto" : `${button.bottom + GAP}px`;
+      el!.style.maxHeight = `${Math.max(above, below) - GAP - MARGIN}px`;
     }
     el.showPopover();
     place();

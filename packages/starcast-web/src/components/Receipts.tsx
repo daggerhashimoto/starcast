@@ -1,8 +1,7 @@
 import { useRef, useState } from "react";
 import type { ChatMessage, ReclaimResult, RelayNote, SettleResult, TurnReceipt, V2ChatHook, VaultHook, WalletHook } from "../hooks/index.js";
-import { amount, number, percent, plural, shorten } from "./format.js";
+import { amount, number, plural, shorten } from "./format.js";
 import { Icon } from "./StarcastIcon.js";
-import { TokenRibbon } from "./TokenRibbon.js";
 import { CopyValue, Drawer, Encryption, Money, Notice, RelayBadge, Spinner } from "./ui.js";
 
 export function billedMessages(messages: ChatMessage[]) {
@@ -10,49 +9,14 @@ export function billedMessages(messages: ChatMessage[]) {
     message.role === "assistant" && message.receipt !== null);
 }
 
-const mix = [
-  ["input", "Input", "input_tokens"],
-  ["cache-read", "Cache read", "cache_read_tokens"],
-  ["cache-write", "Cache write", "cache_write_tokens"],
-  ["output", "Output", "output_tokens"],
-  ["reasoning", "Reasoning", "reasoning_tokens"],
-] as const;
-
-function TokenMix({ usage }: { usage: TurnReceipt["usage"] }) {
-  const total = Object.values(usage).reduce((sum, tokens) => sum + tokens, 0);
-  const parts = mix.map(([id, label, key]) => ({ id, label, share: total ? usage[key] / total : 0 })).filter(part => part.share > 0);
-  return (
-    <div className="token-mix" aria-hidden="true">
-      <div className="token-bar">
-        {parts.map(({ id, share }) => <span key={id} className={id} style={{ flexGrow: share }} />)}
-      </div>
-      <ul>{parts.map(({ id, label, share }) => <li key={id} className={id}>{label} {share < 0.01 ? "<1%" : percent(Math.round(share * 100) / 100)}</li>)}</ul>
-    </div>
-  );
-}
-
-function CipherProof({ encrypted }: { encrypted: boolean }) {
-  return (
-    <div className={encrypted ? "cipher" : "cipher open"}>
-      <div className="cipher-path" aria-hidden="true">
-        <span>Browser</span><i /><Icon name={encrypted ? "guard" : "exposed"} size={24} /><i /><span>Seller</span>
-      </div>
-      {encrypted ? (
-        <p><strong>X25519 ECDH · AES-256-GCM</strong>Sealed in this browser and opened by the seller. The directory only passed on ciphertext.</p>
-      ) : <p><strong>Sent as plaintext</strong>The directory and the seller could read this turn.</p>}
-    </div>
-  );
-}
-
 function ReceiptDetail({ receipt, encrypted }: { receipt: TurnReceipt; encrypted: boolean }) {
   const { usage } = receipt;
   return (
     <section className="drawer-section receipt-detail">
       <div className="between">
-        <p className="receipt-amount"><Money value={amount(receipt.turnCostUsdc)} /> <span>USDC</span></p>
+        <p className="big-amount"><Money value={amount(receipt.turnCostUsdc)} /> <span>USDC</span></p>
         <Encryption active={encrypted} />
       </div>
-      <TokenMix usage={usage} />
       <dl className="data-list">
         <div><dt>Input tokens</dt><dd>{number(usage.input_tokens)}</dd></div>
         <div><dt>Cache read</dt><dd>{number(usage.cache_read_tokens)}</dd></div>
@@ -60,9 +24,10 @@ function ReceiptDetail({ receipt, encrypted }: { receipt: TurnReceipt; encrypted
         <div><dt>Output tokens</dt><dd>{number(usage.output_tokens)}</dd></div>
         <div><dt>Reasoning tokens</dt><dd>{number(usage.reasoning_tokens)}</dd></div>
       </dl>
-      <CipherProof encrypted={encrypted} />
+      <p>{encrypted ? "Sealed in this browser and opened by the seller. The directory only passed on ciphertext." :
+        "Sent as plaintext. The directory and the seller could read this turn."}</p>
       <dl className="data-list identifiers">
-        {encrypted && <div><dt>Encryption</dt><dd className="mono positive">STARCAST_E2EE_V1</dd></div>}
+        {encrypted && <div><dt>Encryption</dt><dd title="STARCAST_E2EE_V1">X25519, AES-256-GCM</dd></div>}
         <div><dt>Receipt SHA-256</dt><dd><CopyValue value={receipt.receiptHash} label="receipt hash" /></dd></div>
         <div><dt>Channel ID</dt><dd><CopyValue value={receipt.channelId} label="channel ID" /></dd></div>
         <div><dt>Seller</dt><dd><CopyValue value={receipt.sellerAddress} label="seller address" /></dd></div>
@@ -76,7 +41,7 @@ function RelayDetail({ message: { model, relay, sources } }: { message: ChatMess
   return (
     <section className="drawer-section receipt-detail">
       <div className="between">
-        <p className="receipt-amount">Free</p>
+        <p className="big-amount">Free</p>
         <RelayBadge />
       </div>
       <dl className="data-list">
@@ -85,12 +50,7 @@ function RelayDetail({ message: { model, relay, sources } }: { message: ChatMess
         {relay.tokensPerSec !== null && <div><dt>Speed</dt><dd>{number(Math.round(relay.tokensPerSec))} tok/s</dd></div>}
         {sources && <div><dt>Web sources</dt><dd>{number(sources.length)}</dd></div>}
       </dl>
-      <div className="cipher open">
-        <div className="cipher-path" aria-hidden="true">
-          <span>Browser</span><i /><Icon name="relay" size={24} /><i /><span>Model</span>
-        </div>
-        <p><strong>Not end-to-end encrypted</strong>Starcast’s relay reads the messages and passes them on to the model.</p>
-      </div>
+      <p className="warning">Not end-to-end encrypted. Starcast’s relay reads the messages and passes them on to the model.</p>
       <dl className="data-list identifiers">
         <div><dt>Reply SHA-256</dt><dd><CopyValue value={relay.responseHash ?? ""} label="reply hash" /></dd></div>
       </dl>
@@ -102,9 +62,9 @@ function RelayDetail({ message: { model, relay, sources } }: { message: ChatMess
 type Stage = "idle" | "open" | "closing" | "waiting" | "closed";
 
 const lifecycle = [
-  ["Vault Reserve Locked", "Part of your vault is set aside for one seller on Soroban."],
-  ["Off-Chain Metered Vouchers", "Each reply updates a signed voucher. No transaction, no fee."],
-  ["Settle / Reclaim Reserve", "The seller is paid what the last voucher says. The rest returns to your vault."],
+  ["Reserved", "Part of your balance is set aside for one seller."],
+  ["Paying per reply", "Each reply updates a signed voucher. No transaction, no fee."],
+  ["Settled", "The seller is paid what the last voucher says. The rest returns to your balance."],
 ] as const;
 
 function Lifecycle({ stage }: { stage: Stage }) {
@@ -173,7 +133,7 @@ export function Receipts({ open, receiptId, inspect, onClose, openVault, wallet,
     vault.activeChannels > 0 ? "open" : billed ? "closed" : "idle";
 
   return (
-    <Drawer title="Receipts & Channels" onClose={onClose}>
+    <Drawer title="Receipts" onClose={onClose}>
       <div ref={detail} tabIndex={-1}>
         {selected?.receipt ? (
           <ReceiptDetail receipt={selected.receipt} encrypted={selected.encrypted} />
@@ -181,13 +141,13 @@ export function Receipts({ open, receiptId, inspect, onClose, openVault, wallet,
           <RelayDetail message={{ ...selected, relay: selected.relay }} />
         ) : (
           <section className="drawer-section">
-            <h3 className="inline"><Icon name="voucher" size={20} />No receipts yet</h3>
+            <h3>No receipts yet</h3>
             <p>Each paid reply includes a signed receipt with its token counts, cost and channel ID.</p>
           </section>
         )}
       </div>
       <section className="drawer-section">
-        <h3 className="inline"><Icon name="channel" size={18} />Channel settlement</h3>
+        <h3>Payment channels</h3>
         {wallet.active ? (
           <>
             <dl className="data-list">
@@ -195,10 +155,10 @@ export function Receipts({ open, receiptId, inspect, onClose, openVault, wallet,
               <div><dt>Reserved</dt><dd>{amount(vault.lockedUsdc)} USDC</dd></div>
             </dl>
             <Lifecycle stage={stage} />
-            <p>Settle all channels for this wallet across chats to return unused reserves to your vault.</p>
+            <p>Settling closes this wallet’s channels in all chats and returns what was not spent.</p>
             {chat.isStreaming && <p>Wait for the reply to finish or stop generation first.</p>}
             <button type="button" className="btn primary" disabled={busy} onClick={() => void settle()}>
-              {chat.isSettling ? <><Spinner />Settling…</> : "Settle Channel"}
+              {chat.isSettling ? <><Spinner />Settling…</> : "Settle channels"}
             </button>
             {vault.error && <Notice>{vault.error}</Notice>}
             {results?.length === 0 && (
@@ -231,8 +191,8 @@ export function Receipts({ open, receiptId, inspect, onClose, openVault, wallet,
                           ) : (
                             <p>{result.reason.replace(/\.$/, "")}. Request a close now, then reclaim the reserve after the waiting period.</p>
                           )}
-                          <button className="btn secondary" disabled={busy} onClick={() => void reclaim(result.channelId)}>
-                            {reclaiming === result.channelId && <Spinner />}Reclaim Channel
+                          <button className="btn" disabled={busy} onClick={() => void reclaim(result.channelId)}>
+                            {reclaiming === result.channelId && <Spinner />}Reclaim channel
                           </button>
                         </>
                       )}
@@ -247,13 +207,13 @@ export function Receipts({ open, receiptId, inspect, onClose, openVault, wallet,
         ) : (
           <>
             <p>Connect the wallet you used for this thread to manage its channels.</p>
-            <button className="btn secondary" onClick={openVault}>Connect wallet</button>
+            <button className="btn" onClick={openVault}>Connect wallet</button>
           </>
         )}
       </section>
-      {receipts.length > 0 && (
+      {receipts.length > 1 && (
         <section className="drawer-section">
-          <h3 className="inline"><Icon name="ledger" size={18} />Thread receipts</h3>
+          <h3>All receipts of this chat</h3>
           <ol className="receipt-list">
             {receipts.map(({ id, receipt, relay, model }, index) => (
               <li key={id}>
@@ -264,7 +224,6 @@ export function Receipts({ open, receiptId, inspect, onClose, openVault, wallet,
                 }}>
                   <span><strong>#{index + 1} · {model}</strong><small className="mono">{receipt ? shorten(receipt.receiptHash) : `Relay reply ${shorten(relay?.responseHash ?? "")}`}</small></span>
                   <span className="mono">{receipt ? <><Money value={amount(receipt.turnCostUsdc)} /> USDC</> : "Free"}</span>
-                  {receipt ? <TokenRibbon done /> : <Icon name="relay" size={16} className="relay-line" />}
                 </button>
               </li>
             ))}

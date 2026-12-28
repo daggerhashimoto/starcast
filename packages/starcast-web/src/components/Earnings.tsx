@@ -42,7 +42,7 @@ export function Earnings({ offerings }: { offerings: DirectoryOffering[] }) {
   const streams = preset ? Math.max(1, Math.ceil(plan.sustainedOutput / preset.tokensPerSec)) : null;
 
   return (
-    <section className="earnings plate" aria-label="Earnings estimator">
+    <section className="earnings panel" aria-label="Earnings estimator">
       <div className="earnings-inputs">
         <div className="gpu-chips" role="group" aria-label="GPU">
           {GPU_PRESETS.map(option => (
@@ -79,10 +79,9 @@ export function Earnings({ offerings }: { offerings: DirectoryOffering[] }) {
               <div><dt>Points per week</dt><dd>{number(plan.weeklyPoints)}</dd></div>
             </dl>
             <p>
-              {difference !== null && <span className={difference > 0.005 ? "badge warning" : "badge secure"}>
-                {Math.abs(difference) <= 0.005 ? "At the directory average" :
-                  `${percent(Math.abs(difference))} ${difference < 0 ? "below" : "above"} the directory average`}</span>}
-              <span className="badge">{isTee ? "TEE tier, points × 1.25" : "Community tier"}</span>
+              {difference !== null && <>Your price is {Math.abs(difference) <= 0.005 ? "at" :
+                `${percent(Math.abs(difference))} ${difference < 0 ? "below" : "above"}`} the directory average. </>}
+              {isTee ? "TEE tier, points × 1.25." : "Community tier."}
             </p>
             <p className="fine-print">
               Testnet USDC after the {percent(PROTOCOL_FEE)} protocol fee, at the volume you enter. Nobody guarantees demand.

@@ -8,9 +8,8 @@ import {
 } from "./commands.js";
 import { Earnings } from "./Earnings.js";
 import { dateTime, gpuName, gpuSpecs, number, percent, pretty, shorten } from "./format.js";
-import { usePreference } from "./preference.js";
 import { Icon } from "./StarcastIcon.js";
-import { CopyValue, Encryption, Gauge, Kite, Notice, Spinner } from "./ui.js";
+import { CopyValue, Encryption, Notice, Spinner } from "./ui.js";
 
 /** Each client and the API that it speaks. */
 const tools = {
@@ -25,76 +24,68 @@ type Tool = keyof typeof tools;
 const EXAMPLE_MODEL = "qwen/qwen4-35b-a3b";
 
 interface ConnectProps {
+  /** The page for sellers, and not the one for buyers. */
+  selling: boolean;
   directory: DirectoryHook;
   points: PointsHook;
   selected: DirectoryOffering | null;
 }
 
-export function Connect({ directory, points, selected }: ConnectProps) {
-  const [section, setSection] = usePreference("connect", ["all", "agents", "gpu"]);
+export function Connect({ selling, directory, points, selected }: ConnectProps) {
   return (
     <div className="page-scroll">
       <section className="page connect-page" aria-labelledby="connect-title">
+        <nav className="segmented" aria-label="Connect or sell">
+          <a href="#connect" aria-current={selling ? undefined : "page"}>Connect your tools</a>
+          <a href="#sell" aria-current={selling ? "page" : undefined}>Sell your GPU</a>
+        </nav>
         <div className="page-title">
-          <div><h1 id="connect-title">Connect & sell<Kite /></h1>
-            <p>Point your coding agents at encrypted, pay-per-token GPUs, or put your own GPU to work.</p></div>
-          <div className="segmented" role="group" aria-label="Show">
-            {([["all", "All"], ["agents", "Connect Your Agents"], ["gpu", "Sell Your GPU"]] as const).map(([id, label]) => (
-              <button type="button" key={id} aria-pressed={section === id} onClick={() => setSection(id)}>{label}</button>
-            ))}
-          </div>
+          {selling ? (
+            <div><h1 id="connect-title">Sell your GPU</h1>
+              <p>Starcast finds Ollama, LM Studio, vLLM or SGLang on your machine and opens an encrypted outbound tunnel. No inbound port
+                has to be open.</p></div>
+          ) : (
+            <div><h1 id="connect-title">Connect your tools</h1>
+              <p>Point your editor, agent or code at encrypted GPUs that you pay by the token.</p></div>
+          )}
         </div>
-        {section !== "gpu" && (
-          <section className="buyer-setup" aria-labelledby="buyer-title">
-            <h2 id="buyer-title">Connect your agents</h2>
-            <ol className="guide">
-              <li>
-                <h3>Build the CLI and fund a wallet</h3>
-                <p>Needs Node.js 22.12 or later. Line 2 makes a wallet and deposits Testnet USDC.</p>
-                <Command value={BUILD_CLI} />
-                <Command value={INIT_WALLET} />
-              </li>
-              <li>
-                <h3>Start the encrypted proxy</h3>
-                <p>Leave it running. It only talks to sellers that take end-to-end encrypted requests.</p>
-                <Command value={START_PROXY} />
-              </li>
-              <li><Configurator directory={directory} selected={selected} /></li>
-            </ol>
-          </section>
-        )}
-        {section !== "agents" && (
-          <section className="seller-setup" aria-labelledby="seller-title">
-            <div className="section-head">
-              <h2 id="seller-title">Sell your GPU</h2>
-              <p>Starcast finds Ollama, LM Studio, vLLM or SGLang on your machine and opens an encrypted outbound tunnel, so no
-                inbound port has to be open.</p>
-            </div>
-            <ol className="guide">
-              <li>
-                <h3>Build the seller node</h3>
-                <p>Needs Node.js 22.12 or later. Builds the protocol, directory, node and CLI in that order.</p>
-                <Command value={BUILD_SELLER} />
-              </li>
-              <li>
-                <h3>Start selling</h3>
-                <p>Run it from the repository root. It asks which model to sell and at what price.</p>
+        {selling ? (
+          <ol className="guide seller-setup">
+            <li>
+              <h2>Build the seller node</h2>
+              <p>Needs Node.js 22.12 or later. Builds the protocol, directory, node and CLI in that order.</p>
+              <Command value={BUILD_SELLER} />
+            </li>
+            <li>
+              <h2>Set a price and start</h2>
+              <p>See what your GPU could earn, then run the command that comes out from the repository root.</p>
+              <Earnings offerings={directory.offerings} />
+              <details className="flags">
+                <summary>Other ways to start it<Icon name="down" size={14} /></summary>
+                <p>Without prices it asks which model to sell and at what price.</p>
                 <Command value={SELL} />
-                <details className="flags">
-                  <summary>Optional pricing and backend flags</summary>
-                  <p>Set <code>--backend</code> to your server. Prices use whole nanodollars per token.
-                    This example charges $0.08 for 1M input tokens and $0.24 for 1M output tokens.</p>
-                  <Command value={`${SELL} --backend ollama --price-in 80 --price-out 240`} />
-                </details>
-              </li>
-              <li className="step-row">
-                <h3>Set a price</h3>
-                <p>See what your GPU could earn, then start the node with the command that comes out.</p>
-                <Earnings offerings={directory.offerings} />
-              </li>
-              <li><SellerCheck directory={directory} points={points} /></li>
-            </ol>
-          </section>
+                <p>Set <code>--backend</code> to your server. Prices use whole nanodollars per token.
+                  This example charges $0.08 for 1M input tokens and $0.24 for 1M output tokens.</p>
+                <Command value={`${SELL} --backend ollama --price-in 80 --price-out 240`} />
+              </details>
+            </li>
+            <li><SellerCheck directory={directory} points={points} /></li>
+          </ol>
+        ) : (
+          <ol className="guide buyer-setup">
+            <li>
+              <h2>Build the CLI and fund a wallet</h2>
+              <p>Needs Node.js 22.12 or later. The second line makes a wallet and deposits Testnet USDC.</p>
+              <Command value={BUILD_CLI} />
+              <Command value={INIT_WALLET} />
+            </li>
+            <li>
+              <h2>Start the encrypted proxy</h2>
+              <p>Leave it running. It only talks to sellers that take end-to-end encrypted requests.</p>
+              <Command value={START_PROXY} />
+            </li>
+            <li><Configurator directory={directory} selected={selected} /></li>
+          </ol>
         )}
       </section>
     </div>
@@ -114,7 +105,7 @@ function Configurator({ directory, selected }: Pick<ConnectProps, "directory" | 
   return (
     <>
       <div className="configurator-title">
-        <h3>Configure your client</h3>
+        <h2>Set up your client</h2>
         <p>Choose a client and a live model. The snippet is ready to paste.</p>
         <label className="select-shell">
           <select aria-label="Model" value={model ?? ""} disabled={!names.length} onChange={event => setChoice(event.target.value)}>
@@ -124,7 +115,7 @@ function Configurator({ directory, selected }: Pick<ConnectProps, "directory" | 
           <Icon name="down" size={14} />
         </label>
       </div>
-      <div className="configurator plate">
+      <div className="configurator panel">
         <div className="tool-tabs" role="group" aria-label="Client">
           {(Object.keys(tools) as Tool[]).map(name => <button type="button" key={name} aria-pressed={name === tool}
             onClick={() => setTool(name)}>{name}</button>)}
@@ -170,7 +161,7 @@ function Configurator({ directory, selected }: Pick<ConnectProps, "directory" | 
           )}
           <p className="configurator-foot">
             {nodes[0] && <span>Served by {gpuName(nodes[0])}{nodes.length > 1 && ` and ${nodes.length - 1} more`}</span>}
-            <a className="text-link" href="#models">Compare models <Icon name="launch" size={13} /></a>
+            <a className="text-link" href="#models">Compare models</a>
           </p>
         </div>
       </div>
@@ -198,22 +189,21 @@ function SellerCheck({ directory, points }: Pick<ConnectProps, "directory" | "po
   const checking = directory.loading && !seller;
   const probe = seller?.telemetry[0];
   const checks: [string, boolean | null, string][] = checked ? [
-    ["Directory Listed", checking ? null : !!seller?.offerings.length,
+    ["Listed in the directory", checking ? null : !!seller?.offerings.length,
       seller?.offerings.length ? `${seller.offerings.length} signed ${seller.offerings.length === 1 ? "listing" : "listings"}` : "No live listing found"],
-    ["E2EE Key Verified", checking ? null : !!seller?.offerings.length && seller.offerings.every(item => item.supportsE2ee),
+    ["Encryption key verified", checking ? null : !!seller?.offerings.length && seller.offerings.every(item => item.supportsE2ee),
       seller?.offerings.some(item => item.supportsE2ee) ? "X25519 key in the signed manifest" : "No encryption key in a manifest"],
-    ["Secret-Shopper Probe", checking || (seller && probe?.passRate == null) ? null :
+    ["Passes test requests", checking || (seller && probe?.passRate == null) ? null :
       !!seller && seller.telemetry.every(entry => (entry.passRate ?? 1) >= 0.8 && !entry.fingerprintFailed),
-      probe ? `${probe.probesPassed}/${probe.probesTotal} probes passed` : "No probe results yet"],
-    ["Points Indexed", !account.account ? null : account.account.epochs.length > 0,
+      probe ? `${probe.probesPassed} of ${probe.probesTotal} passed` : "No test results yet"],
+    ["Earns points", !account.account ? null : account.account.epochs.length > 0,
       account.account ? account.account.epochs.length ? `${account.account.epochs.length} ${account.account.epochs.length === 1 ? "epoch" : "epochs"} on record` :
         "Nothing settled yet" : account.failed ? "Couldn’t load its points" : address ? "Looking it up" : "Needs the Stellar address"],
   ] : [];
   return (
-    <section className="seller-check step-row" aria-labelledby="check-title">
-      <h3 id="check-title">Check My Seller Node</h3>
-      <p>See what buyers see: listing, encryption, probes and points.</p>
-      <div className="plate console">
+    <section className="seller-check" aria-labelledby="check-title">
+      <h2 id="check-title">Check your node</h2>
+      <p>See what buyers see: listing, encryption, test results and points.</p>
       <form className="search-form" onSubmit={event => { event.preventDefault(); check(input); }}>
         <label className="input-shell">
           <Icon name="search" size={15} />
@@ -221,7 +211,7 @@ function SellerCheck({ directory, points }: Pick<ConnectProps, "directory" | "po
             aria-label="Stellar address or seller public key" placeholder="G… address or hex key"
             onChange={event => { setInput(event.target.value); setChecked(""); }} />
         </label>
-        <button className="btn secondary" type="submit" disabled={!input.trim() || account.loading}>Check</button>
+        <button className="btn" type="submit" disabled={!input.trim() || account.loading}>Check</button>
       </form>
       {candidates.length > 0 && (
         <div className="seller-chips">
@@ -255,7 +245,6 @@ function SellerCheck({ directory, points }: Pick<ConnectProps, "directory" | "po
           </div>
         </>
       )}
-      </div>
     </section>
   );
 }
@@ -269,25 +258,23 @@ function NodeStatus({ seller }: { seller: SellerView }) {
     const probe = probes.get(id);
     return (
       <div className="node-model" key={id}>
-        <div className="node-head">
-          <Gauge value={item?.qualityScore ?? probe?.qualityScore} label="Secret Shopper score" size={84} />
-          <div>
-            <h4>{item?.offering.service_id ?? probe?.serviceId}</h4>
-            <p>{item ? `${gpuName(item)} · ${gpuSpecs(item)}` : "Not listed right now"}</p>
-            <div className="badges">
-              {item && <Encryption active={item.supportsE2ee} />}
-              <span className={probe?.status === "listed" ? "badge secure" : "badge"}>{probe ? pretty(probe.status) : "No probe data"}</span>
-              {item && !item.isReachable && <span className="badge warning">Unreachable from a browser</span>}
-              {probe?.fingerprintFailed && <span className="badge failed">Fingerprint mismatch</span>}
-            </div>
-          </div>
+        <div>
+          <h3>{item?.offering.service_id ?? probe?.serviceId}</h3>
+          <p>{item ? `${gpuName(item)} · ${gpuSpecs(item)}` : "Not listed right now"}</p>
+        </div>
+        <div className="badges">
+          {item && <Encryption active={item.supportsE2ee} />}
+          <span className="badge">{probe ? pretty(probe.status) : "Not tested yet"}</span>
+          {item && !item.isReachable && <span className="badge warning">Unreachable from a browser</span>}
+          {probe?.fingerprintFailed && <span className="badge failed">Replies don’t match the model</span>}
         </div>
         <dl className="data-list">
-          <div><dt>Pass rate</dt><dd>{percent(probe?.passRate)} {probe && `(${probe.probesPassed}/${probe.probesTotal})`}</dd></div>
+          <div><dt>Score</dt><dd>{percent(item?.qualityScore ?? probe?.qualityScore)}</dd></div>
+          <div><dt>Tests passed</dt><dd>{percent(probe?.passRate)} {probe && `(${probe.probesPassed}/${probe.probesTotal})`}</dd></div>
           <div><dt>Uptime</dt><dd>{percent(probe?.uptimeRatio)}</dd></div>
-          <div><dt>Time to first token</dt><dd>{number(item?.ttftMs)} ms</dd></div>
-          <div><dt>Throughput</dt><dd>{number(item?.tokensPerSec)} tok/s</dd></div>
-          <div><dt>Last probe</dt><dd>{dateTime(probe?.lastProbeAtUnix ?? item?.lastProbeAtUnix ?? null)}</dd></div>
+          <div><dt>First token after</dt><dd>{number(item?.ttftMs)} ms</dd></div>
+          <div><dt>Speed</dt><dd>{number(item?.tokensPerSec)} tok/s</dd></div>
+          <div><dt>Last test</dt><dd>{dateTime(probe?.lastProbeAtUnix ?? item?.lastProbeAtUnix ?? null)}</dd></div>
           {probe && <div><dt>Last failure</dt><dd>{probe.lastFailure || "None reported"}</dd></div>}
         </dl>
       </div>

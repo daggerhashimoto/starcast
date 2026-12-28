@@ -2,9 +2,8 @@ import type { CSSProperties } from "react";
 import type { DirectoryOffering } from "../hooks/index.js";
 import { axisTicks } from "./fleet.js";
 import { gpuName, number, rate } from "./format.js";
-import { STAR } from "./StarcastIcon.js";
 
-/** Every measured listing by what its output costs and how fast it comes. The matrix has the same numbers as a table. */
+/** Every measured listing by what its output costs and how fast it comes. The list has the same numbers. */
 export function PriceSpeed({ offerings, inspect }: { offerings: DirectoryOffering[]; inspect: (id: string) => void }) {
   const measured = offerings.flatMap(item => item.tokensPerSec === null ? [] :
     [{ item, speed: item.tokensPerSec, price: item.offering.pricing_nusd.output }]);
@@ -14,8 +13,7 @@ export function PriceSpeed({ offerings, inspect }: { offerings: DirectoryOfferin
   const right = prices.at(-1)!;
   const top = speeds.at(-1)!;
   return (
-    <section className="price-speed plate" aria-labelledby="price-speed-title">
-      <h2 id="price-speed-title">Speed against price</h2>
+    <section className="price-speed" aria-label="Speed against price">
       <p>Higher is faster, further left is cheaper.</p>
       <div className="plot-unit" aria-hidden="true">Tokens per second</div>
       <div className="plot">
@@ -30,7 +28,7 @@ export function PriceSpeed({ offerings, inspect }: { offerings: DirectoryOfferin
               <button type="button" key={item.id} className="plot-mark" data-side={x > 0.6 ? "left" : "right"}
                 style={{ left: `${x * 100}%`, bottom: `${(speed / top) * 100}%` } as CSSProperties} onClick={() => inspect(item.id)}
                 aria-label={`${gpuName(item)}, ${item.offering.service_id}: ${number(speed)} tok/s at ${rate(price)} per 1M output tokens`}>
-                <svg width="19" height="19" viewBox="0 0 40 40" aria-hidden="true"><path d={STAR} /></svg>
+                <i aria-hidden="true" />
                 <span className="plot-label"><strong>{gpuName(item)}</strong>
                   <span>{number(speed)} tok/s, {rate(price)}</span></span>
               </button>

@@ -15,9 +15,9 @@ export interface Workload {
 }
 
 export const WORKLOADS = [
-  { name: "Quick Chat", inputTokens: 1_000, outputTokens: 500, cachePercent: 0 },
-  { name: "Code Audit", inputTokens: 16_000, outputTokens: 4_000, cachePercent: 0 },
-  { name: "Agent Loop", inputTokens: 100_000, outputTokens: 15_000, cachePercent: 70 },
+  { name: "Quick chat", inputTokens: 1_000, outputTokens: 500, cachePercent: 0 },
+  { name: "Code audit", inputTokens: 16_000, outputTokens: 4_000, cachePercent: 0 },
+  { name: "Agent loop", inputTokens: 100_000, outputTokens: 15_000, cachePercent: 70 },
 ] as const satisfies readonly (Workload & { name: string })[];
 
 const flat = (input: number, cacheRead: number, output: number): PricingNusd =>
