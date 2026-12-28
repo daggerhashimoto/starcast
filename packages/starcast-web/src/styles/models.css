@@ -19,7 +19,7 @@
 .market-table tbody th small { display: block; margin-top: 2px; }
 .market-table tbody tr { position: relative; }
 .market-table tbody tr:hover { background: var(--surface); }
-.market-table tbody tr[data-chosen="true"] { background: linear-gradient(100deg, var(--tint), transparent); box-shadow: inset 2px 0 var(--accent); }
+.market-table tbody tr[data-chosen="true"] { background: linear-gradient(100deg, var(--tint), transparent); }
 .market-table tr[data-chosen="true"] .row-open { color: var(--accent); }
 .relay-rows li[data-chosen="true"] { background: linear-gradient(100deg, var(--warning-bg), var(--surface)); }
 .row-open svg { display: inline; vertical-align: middle; margin-left: 6px; }
