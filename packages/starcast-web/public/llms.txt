@@ -1,0 +1,38 @@
+# Starcast
+
+> An open market for AI inference on Stellar Testnet. Buyers pay sellers per token in Circle's test USDC with no account and no subscription, over end-to-end encrypted (`STARCAST_E2EE_V1`) payment channels.
+
+Everything currently runs on Stellar Testnet with test money. XLM covers only network fees and reserves. The optional free relay on `app.0ai.run` is not end-to-end encrypted and reads messages sent through it.
+
+## Live Testnet endpoints
+
+- [Web app](https://app.0ai.run): Browser client with a one-click Testnet demo wallet, Freighter support, and optional free relay replies.
+- [Directory health](https://directory.0ai.run/v1/health): Seller directory liveness and online seller count.
+- [Directory offerings](https://directory.0ai.run/v1/offerings): Signed seller manifests, prices in nanodollars per token, and probe telemetry.
+- [Directory quality telemetry](https://directory.0ai.run/v1/telemetry/quality): Secret-shopper probe pass rates and scores.
+- [Points API health](https://points.0ai.run/v1/health): Weekly points indexer (loyalty score only, no monetary value).
+- [Free relay info](https://starcast-gateway.0ai.run/api/mpp/info): Free-tier model catalog and daily limits (not end-to-end encrypted).
+
+## Contracts on Stellar Testnet (v2.1)
+
+- [starcast-deposits](https://lab.stellar.org/r/testnet/contract/CBLJACTFZRF45MKTIQADFEMRZZS33RSIHTQCBHLJOPKU467DNNC55ZZO): `CBLJACTFZRF45MKTIQADFEMRZZS33RSIHTQCBHLJOPKU467DNNC55ZZO` (buyer USDC custody and timelocked module admission).
+- [starcast-channels](https://lab.stellar.org/r/testnet/contract/CDOZEQTPNEVHP4STVYXHUEN7K2WRNS7UQFJ6I2OIVYR4P7DCKDGRLX4S): `CDOZEQTPNEVHP4STVYXHUEN7K2WRNS7UQFJ6I2OIVYR4P7DCKDGRLX4S` (Ed25519 payment channel verification and settlement; holds no funds).
+- [Circle Testnet USDC](https://lab.stellar.org/r/testnet/contract/CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA): `CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA` ([Circle faucet](https://faucet.circle.com)).
+
+## Documentation
+
+- [README](https://github.com/kimbotai1337/starcast/blob/main/README.md): Overview, quick start, and build instructions.
+- [Protocol specification](https://github.com/kimbotai1337/starcast/blob/main/docs/SPEC.md): Exact buyer-signed byte layouts, `STARCAST_E2EE_V1` (X25519, HKDF-SHA256, AES-256-GCM), manifests, receipts, and integer nanodollar metering.
+- [Smart contracts](https://github.com/kimbotai1337/starcast/blob/main/docs/CONTRACTS.md): Soroban storage, TTLs, entrypoints, channel state machine, error codes, and WASM zero-float audit.
+- [System architecture](https://github.com/kimbotai1337/starcast/blob/main/docs/ARCHITECTURE.md): Topology, turn lifecycle, WebSocket NAT tunnel framing, secret-shopper prober, and failure recovery.
+- [Seller node and plugins](https://github.com/kimbotai1337/starcast/blob/main/docs/SELLERS.md): Seller `config.json` schema, vLLM/Ollama/SGLang/OpenAI/Anthropic adapters, `external-http` plugin contract, and channel persistence.
+- [Security model](https://github.com/kimbotai1337/starcast/blob/main/docs/SECURITY.md): Trust boundaries, browser WebCrypto/CSP, desktop Tauri keychain and signing rules, CLI proxy secret masking, and relay isolation.
+- [Points indexer and audit](https://github.com/kimbotai1337/starcast/blob/main/docs/POINTS.md): Weekly epochs, anti-wash-trading transfer-graph audit, scoring math, and HTTP API.
+- [CLI reference](https://github.com/kimbotai1337/starcast/blob/main/cli/README.md): `starcast init`, `sell`, `vault`, and local OpenAI/Anthropic `proxy` for Claude Code, Cursor, Codex, and SDKs.
+
+## Optional
+
+- [Free relay protocol](https://github.com/kimbotai1337/starcast/blob/main/docs/RELAY.md): Free-tier quotas, wallet proof format, and legacy v1 relay billing.
+- [Relay server setup](https://github.com/kimbotai1337/starcast/blob/main/ml/README.md): Running `ml/tier_b_relay_server.py` and web search guardrails.
+- [VPS infrastructure](https://github.com/kimbotai1337/starcast/blob/main/infra/README.md): systemd units, static server, shims, and deployment script.
+- [Scripts](https://github.com/kimbotai1337/starcast/blob/main/scripts/README.md): Contract deployment, Google Colab GPU seller, and WASM float audit.
