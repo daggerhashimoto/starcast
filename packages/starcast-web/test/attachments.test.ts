@@ -5,7 +5,7 @@ import { describe, test } from "node:test";
 import {
   AttachmentError, AttachmentTrays, MAX_ATTACHMENTS, MAX_ATTACHMENT_CHARS, type PdfReader, composeMessage, readAttachment, readAttachments, trayOf,
 } from "../src/lib/attachments.js";
-import { blankPagesNote } from "../src/components/format.js";
+import { blankPagesNote, inputSummary } from "../src/components/format.js";
 
 const noPdf: PdfReader = async () => {
   throw new Error("PDF.js must not be loaded");
@@ -17,6 +17,13 @@ const refusal = async (promise: Promise<unknown>) => {
   assert.ok(error instanceof AttachmentError, String(error));
   return error;
 };
+
+test("a draft lists only the files and earlier messages it includes", () => {
+  assert.equal(inputSummary(71, 0), "About 71 input tokens.");
+  assert.equal(inputSummary(101, 1), "About 101 input tokens including 1 earlier message.");
+  assert.equal(inputSummary(200, 0, 2), "About 200 input tokens including 2 files.");
+  assert.equal(inputSummary(2400, 2, 1), "About 2,400 input tokens including 1 file and 2 earlier messages.");
+});
 
 describe("a file", () => {
   test("of text is taken whole, whatever its name", async () => {
@@ -39,7 +46,7 @@ describe("a file", () => {
       ["password", read("a.pdf", "%PDF", "", undefined, async (_, name) => { throw new AttachmentError("password", name); })],
     ] as const) assert.equal((await refusal(attempt)).code, code);
     assert.equal((await read("just.txt", "x".repeat(MAX_ATTACHMENT_CHARS))).text.length, MAX_ATTACHMENT_CHARS);
-    assert.match((await refusal(read("b.txt", "x".repeat(20), "", 10))).message, /“b\.txt” has 20 characters.*47,990 are taken/);
+    assert.match((await refusal(read("b.txt", "x".repeat(20), "", 10))).message, /“b\.txt” has 20 characters.*47,990 are already in use/);
   });
 
   test("goes to the model between two lines that the relay knows", () => {
@@ -84,7 +91,7 @@ describe("the files that wait", () => {
     await adding;
     assert.deepEqual(tray().files.map(({ name }) => name), ["one.txt", "three.txt"]);
     assert.equal(tray().reading.length, 0);
-    assert.match(tray().problems[0]!, /two\.txt.*30,000 are taken/);
+    assert.match(tray().problems[0]!, /two\.txt.*30,000 are already in use/);
     assert.deepEqual(tray("b").files, []);
     trays.remove("a", tray().files[0]!);
     assert.deepEqual([tray().files.length, tray().problems.length], [1, 0]);

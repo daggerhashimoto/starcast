@@ -491,6 +491,14 @@ class SettingsTest(ScriptTest):
         flags = [flag for action in colab.build_parser()._actions for flag in action.option_strings]
         self.assertFalse([flag for flag in flags if re.search("secret|key|seed", flag)])
 
+    def test_launch_needs_publication_and_rights_before_resolving_a_key_or_allocating_a_gpu(self) -> None:
+        for selected in ([], ["--publish"], ["--confirm-rights"]):
+            with self.subTest(selected), patch.object(colab, "resolve_seller_secret") as secret:
+                args = colab.parse_args(["--directory-url", DIRECTORY, *selected])
+                with self.assertRaisesRegex(SystemExit, "--publish --confirm-rights"):
+                    colab.cmd_launch(args)
+                secret.assert_not_called()
+
 
 class PackagingTest(ScriptTest):
     def fake_packages(self) -> pathlib.Path:
@@ -737,7 +745,8 @@ class LaunchTest(WithPackages, WithFakeColab):
         self.dep_file = self.write_state(
             secret=self.secret, deposits_contract=colab.DEFAULT_DEPOSITS_CONTRACT, channels_contract=colab.DEFAULT_CHANNELS_CONTRACT
         )
-        self.argv = ["--directory-url", DIRECTORY, "--deployment-file", str(self.dep_file), "--no-supervise", "--list-timeout", "0"]
+        self.argv = ["--directory-url", DIRECTORY, "--deployment-file", str(self.dep_file), "--no-supervise",
+                     "--list-timeout", "0", "--publish", "--confirm-rights"]
         args = colab.parse_args(self.argv)
         self.seller = colab.identify_seller(colab.build_node_config(args), self.secret)
         self.listed = True
@@ -871,7 +880,7 @@ class RemoteScriptsTest(WithPackages):
 
     def setUp(self) -> None:
         super().setUp()
-        self.args = colab.parse_args(["--directory-url", DIRECTORY, "--list-timeout", "20"])
+        self.args = colab.parse_args(["--directory-url", DIRECTORY, "--list-timeout", "20", "--publish", "--confirm-rights"])
         self.settings = colab.remote_settings(self.args)
         self.run_dir = self.tmp / "run"
         self.secret_file = self.tmp / "sec" / "seller.secret"

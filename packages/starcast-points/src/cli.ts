@@ -12,6 +12,8 @@ import { DEFAULT_ROUND_TIMEOUT_MS } from "./deadline.js";
 import { PointsEngine } from "./engine.js";
 import { HttpDirectoryTelemetrySource, SorobanEventSource } from "./indexer.js";
 import { ValidationError, readAddress, readInteger, readString } from "./json.js";
+import { LifecycleIndex } from "./lifecycle.js";
+import { LifecycleRpc } from "./lifecycle_rpc.js";
 import { redactSecrets } from "./safe_text.js";
 import { DEFAULT_MAX_STALE_SEC, DEFAULT_PORT, PointsServer } from "./server.js";
 import { PointsStore } from "./store.js";
@@ -44,6 +46,13 @@ const USAGE = `Usage: starcast-points --channels-contract <C...> --deposits-cont
   --host <address>              Address to listen on (127.0.0.1)
   --port <number>               Port to listen on (${DEFAULT_PORT})
   --data-dir <path>             Where to keep state (~/.starcast/points)
+  --require-state               Stop on a missing checkpoint instead of starting empty
+  --initialize-state            Create missing checkpoints offline and exit. No RPC, scoring or listener
+  --lifecycle                   Index channel and deposit history independently of points
+  --lifecycle-fallback-rpc <url> Additional trusted read-only RPC for event recovery (repeatable)
+  --lifecycle-replay <path>     Offline only. Merge a trusted lifecycle archive into existing state and exit
+  --deposits-start-ledger <n>   Known deployment ledger per deposits contract (repeat in order)
+  --activity-source <path>      Private probe, demo or opt-in cohort metadata (repeatable)
   --cors-origins <origins>      Web apps that may call this server from a browser, such as
                                 https://app.example.com. Separated by commas, or repeated. Can also be
                                 set as STARCAST_CORS_ORIGINS
@@ -97,6 +106,13 @@ async function main(): Promise<void> {
       "channels-contract": { type: "string", multiple: true, default: [] },
       "deposits-contract": { type: "string", multiple: true, default: [] },
       "start-ledger": { type: "string", multiple: true, default: [] },
+      "deposits-start-ledger": { type: "string", multiple: true, default: [] },
+      "require-state": { type: "boolean", default: false },
+      lifecycle: { type: "boolean", default: false },
+      "initialize-state": { type: "boolean", default: false },
+      "lifecycle-fallback-rpc": { type: "string", multiple: true, default: [] },
+      "lifecycle-replay": { type: "string" },
+      "activity-source": { type: "string", multiple: true, default: [] },
       treasury: { type: "string" },
       "exchange-allowlist": { type: "string" },
       "directory-url": { type: "string" },
@@ -171,7 +187,15 @@ async function main(): Promise<void> {
     minLinkStroops: BigInt(readNumber(values["min-link-stroops"], "--min-link-stroops", 1)),
     minLinkShareBps: readNumber(values["min-link-share-bps"], "--min-link-share-bps", 0, 10_000),
   };
-  const store = new PointsStore(values["data-dir"], networkPassphrase);
+  const depositsStarts = values["deposits-start-ledger"].map((ledger) => readNumber(ledger, "--deposits-start-ledger", 1));
+  if (depositsStarts.length && depositsStarts.length !== audit.depositsContracts.length) {
+    throw new ValidationError("Give one --deposits-start-ledger per deposits contract");
+  }
+  const replay = values["lifecycle-replay"];
+  const initialize = values["initialize-state"];
+  if (initialize && replay) throw new ValidationError("Choose initialization or archive replay");
+  const store = PointsStore.openWriter(values["data-dir"], networkPassphrase, values["require-state"] || !!replay);
+  process.once("exit", () => store.close());
   const engine = new PointsEngine({
     store,
     events,
@@ -185,7 +209,28 @@ async function main(): Promise<void> {
       ? { telemetry: new HttpDirectoryTelemetrySource(values["directory-url"]) }
       : {}),
   });
-  const server = new PointsServer(store, { log, maxStaleSec, corsOrigins, status: () => engine.status });
+  if (initialize) store.initializeCheckpoint();
+  const lifecycle = values.lifecycle || replay ? new LifecycleIndex({
+    directory: join(values["data-dir"], "lifecycle"), networkPassphrase, log, maxStaleSec,
+    requireState: (values["require-state"] && !initialize) || !!replay,
+    contracts: [
+      ...channelsContracts.map((contract, i) => ({ contract, kind: "channels" as const, startLedger: startLedgers[i] || undefined })),
+      ...audit.depositsContracts.map((contract, i) => ({ contract, kind: "deposits" as const, startLedger: depositsStarts[i] })),
+    ],
+    providers: [rpcUrl, ...values["lifecycle-fallback-rpc"]].map((url) =>
+      new LifecycleRpc({ rpcUrl: url, networkPassphrase })),
+    activityFiles: values["activity-source"],
+  }) : undefined;
+  process.once("exit", () => lifecycle?.close());
+  if (initialize) {
+    log("Offline state initialized. No ledger events were fetched");
+    return;
+  }
+  if (replay && lifecycle) {
+    log(`Replayed ${lifecycle.replay(replay)} new lifecycle events. ${JSON.stringify(lifecycle.status())}`);
+    return;
+  }
+  const server = new PointsServer(store, { log, maxStaleSec, corsOrigins, status: () => engine.status, lifecycle });
   log(`Listening on ${await server.listen(port, values.host)}`);
   if (allowlist.length === 0) {
     log("No --exchange-allowlist: people who withdraw from the same exchange will look linked");
@@ -194,23 +239,32 @@ async function main(): Promise<void> {
 
   const watchdog = new StallWatchdog({ limitSec, log });
   let timer: NodeJS.Timeout | undefined;
+  let ledgerTimer: NodeJS.Timeout | undefined;
   let stopped = false;
   for (const signal of ["SIGINT", "SIGTERM"] as const) {
     process.once(signal, () => {
       stopped = true;
       clearTimeout(timer);
+      clearTimeout(ledgerTimer);
       watchdog.stop();
       // A round may be waiting for the network. Every write is atomic, so it can be cut off.
       void server.close().then(() => process.exit(0));
     });
   }
   const run = async () => {
+    store.assertWriter();
     await engine.tick();
     watchdog.roundDone();
     if (!stopped) timer = setTimeout(() => void run().catch(fail), pollSec * 1_000);
   };
+  // A delayed lifecycle RPC cannot hold up points audits or freshness checks.
+  const readLedger = async () => {
+    if (!lifecycle) return;
+    await lifecycle.sync(roundTimeoutSec * 1_000);
+    if (!stopped) ledgerTimer = setTimeout(() => void readLedger().catch(fail), pollSec * 1_000);
+  };
   watchdog.start();
-  await run();
+  await Promise.all([run(), readLedger()]);
 }
 
 /** The server may be listening by now, which would keep the process alive. */

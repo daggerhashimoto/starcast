@@ -66,7 +66,17 @@ export function readNodeConfig(value: unknown, secret: string): StarcastNodeOpti
     readArray(v, "fallback_rpc_urls", 8).map((url) => readString(url, "fallback_rpc_urls", 512)),
   );
   const dataDir = optional(raw.data_dir, (v) => readString(v, "data_dir", 1_024));
+  // Keep the seller's vouchers and upstream spending limits together across restarts.
+  const stateDir = join(
+    dataDir ? resolve(dataDir) : join(homedir(), ".starcast", "node"),
+    channelsContractId,
+    signer.stellarAddress,
+  );
 
+  const entries = readArray(raw.plugins, "plugins", 32);
+  const onboarding = optional(raw.onboarding, (v) => readRecord(v, "onboarding"));
+  const lmStudio = entries.length === 1 && onboarding?.backend === "lmstudio";
+  const endpoint = readEndpoint(raw.endpoint ?? { mode: "tunnel" });
   return {
     signer,
     settlement: new SorobanSettlementAdapter({
@@ -78,16 +88,11 @@ export function readNodeConfig(value: unknown, secret: string): StarcastNodeOpti
       depositsContractId: readString(raw.deposits_contract, "deposits_contract"),
       sellerSecret: secret,
     }),
-    plugins: readArray(raw.plugins, "plugins", 32).map((plugin, i) => createPlugin(plugin, `plugins[${i}]`)),
-    endpoint: readEndpoint(raw.endpoint ?? { mode: "tunnel" }),
-    // Vouchers only count for one seller at one contract, so each pair has a folder of its own.
-    store: new FileChannelStore(
-      join(
-        dataDir ? resolve(dataDir) : join(homedir(), ".starcast", "node"),
-        channelsContractId,
-        signer.stellarAddress,
-      ),
+    plugins: entries.map((plugin, i) =>
+      createPlugin(plugin, `plugins[${i}]`, stateDir, lmStudio),
     ),
+    endpoint,
+    store: new FileChannelStore(stateDir, true),
     policy: readPolicy(raw.policy ?? {}),
     ...(directoryUrl ? { directoryUrl } : {}),
   };

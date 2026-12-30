@@ -7,6 +7,11 @@
  *   GET /v1/epochs/:epochId/leaderboard?role=seller|buyer&limit=50
  *   GET /v1/epochs/:epochId/audit
  *   GET /v1/accounts/:address/points
+ *   GET /v1/lifecycle/status
+ *   GET /v1/activity?network=...&contract=...
+ *   GET /v1/channels/:id?network=...&contract=...
+ *   GET /v1/accounts/:address/channels?network=...&contract=...&role=buyer|seller
+ *   GET /v1/accounts/:address/deposits?network=...&contract=...
  */
 
 import { type IncomingMessage, type Server, type ServerResponse, createServer } from "node:http";
@@ -14,7 +19,8 @@ import type { AddressInfo } from "node:net";
 import { CorsPolicy } from "./cors.js";
 import type { SyncStatus } from "./engine.js";
 import { epochById } from "./epochs.js";
-import { ValidationError, readAddress, readInteger } from "./json.js";
+import { ValidationError, readAddress, readInteger, readOneOf, readString } from "./json.js";
+import type { LifecycleIndex } from "./lifecycle.js";
 import type { PointsStore } from "./store.js";
 import type { EpochAudit, EpochRecord, ExclusionReason, ForfeitReason } from "./types.js";
 
@@ -52,6 +58,7 @@ export interface AccountFlag {
 }
 
 export interface PointsServerOptions {
+  lifecycle?: LifecycleIndex;
   /** How old the newest indexed ledger may be before the service calls itself unhealthy. */
   maxStaleSec?: number;
   /** How the engine that fills the store is doing. */
@@ -135,6 +142,44 @@ export class PointsServer {
       return health;
     }
     if (path === "/v1/epochs") return this.#epochs();
+    const lifecycle = this.options.lifecycle;
+    if (lifecycle) {
+      if (path === "/v1/lifecycle/status") return lifecycle.status();
+      const channel = /^\/v1\/channels\/([^/]+)$/.exec(path);
+      const account = /^\/v1\/accounts\/([^/]+)\/(channels|deposits)$/.exec(path);
+      if (channel || account || path === "/v1/activity") {
+        const params = new URLSearchParams(query);
+        const accepted = ["network", "contract", ...(account ? ["after", "limit"] : []),
+          ...(account?.[2] === "channels" ? ["role"] : [])];
+        for (const name of params.keys()) {
+          if (!accepted.includes(name) || params.getAll(name).length !== 1) throw new ValidationError("Invalid lifecycle query");
+        }
+        const network = readString(params.get("network"), "network");
+        const contract = readString(params.get("contract"), "contract");
+        if (channel) {
+          const record = lifecycle.channel(network, contract, channel[1]!);
+          if (!record) throw new HttpError(404, "channel_unknown", "No indexed record. Check the contract directly");
+          return record;
+        }
+        if (account) {
+          const address = readAddress(account[1], "address");
+          const text = params.get("limit") ?? "100";
+          const limit = readInteger(/^[1-9][0-9]{0,2}$/.test(text) ? Number(text) : null, "limit", 1, 100);
+          const after = params.get("after") ?? undefined;
+          if (account[2] === "deposits") return lifecycle.accountEvents(network, contract, address, limit, after);
+          const role = readOneOf(params.get("role") ?? "buyer", "role", ["buyer", "seller"] as const);
+          return lifecycle.account(network, contract, address, role, limit, after);
+        }
+        if (network !== lifecycle.network || lifecycle.archive(contract).source.kind !== "channels") {
+          throw new ValidationError("Unexpected activity network or contract");
+        }
+        try {
+          return lifecycle.activity(network, contract);
+        } catch {
+          throw new HttpError(503, "activity_unavailable", "Local activity sources cannot be reconciled");
+        }
+      }
+    }
     const epochRoute = /^\/v1\/epochs\/([^/]+)\/(leaderboard|audit)$/.exec(path);
     if (epochRoute) {
       const epochId = epochById(epochRoute[1]!).id;

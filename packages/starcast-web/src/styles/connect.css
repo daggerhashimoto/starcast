@@ -1,5 +1,4 @@
-.connect-page { --page-width: 1024px; --page-art: url("/starcast/link.png"); }
-.connect-page .page-title { margin-block: 28px 32px; }
+.developer-page { --page-art: url("/starcast/link.png"); }
 /* Numbered steps, one after the other, as they are done. */
 .guide { display: grid; gap: 36px; counter-reset: step; }
 .guide > li { position: relative; counter-increment: step; min-width: 0; padding-left: 40px; }
@@ -28,12 +27,8 @@
 .flags p { margin: 12px 0 8px; }
 
 .configurator-title .select-shell { display: flex; width: fit-content; max-width: 100%; margin-bottom: 10px; }
-.tool-tabs { display: flex; gap: 2px; padding: 0 8px; overflow: auto clip; scrollbar-width: none; border-bottom: 1px solid var(--line); }
-.tool-tabs button { position: relative; padding: 11px 9px; color: var(--muted); font-weight: var(--medium); white-space: nowrap; }
-/* The tabs scroll sideways, which cuts off a ring outside them. */
-.tool-tabs button:focus-visible { outline-offset: -3px; }
-.tool-tabs button:is(:hover, [aria-pressed="true"]) { color: var(--text); }
-.tool-tabs button[aria-pressed="true"]::after { position: absolute; inset: auto 9px 0; height: 2px; content: ""; background: var(--accent); border-radius: 1px; }
+.tool-tabs { display: flex; gap: 4px; padding: 8px; overflow: auto clip; scrollbar-width: none; }
+.tool-tabs button { padding: 7px 10px; color: var(--sub); font-size: var(--t2); font-weight: var(--medium); white-space: nowrap; border-radius: var(--r1); }
 .configurator-body { padding: 16px; }
 .configurator-body > p:first-child, .configurator-body > .between { margin-bottom: 10px; }
 .configurator-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 12px; color: var(--muted); font-size: var(--t2); }
@@ -72,9 +67,6 @@
 .node-model + .node-model { margin-top: 18px; padding-top: 18px; border-top: 1px solid var(--line); }
 
 @media (max-width: 790px) {
-  .connect-page > .segmented { display: flex; }
-  .connect-page > .segmented a { flex: 1; }
-  .connect-page .page-title { margin-block: 22px 24px; }
   .guide { gap: 30px; }
   .guide > li { padding-left: 0; }
   .guide > li:not(:last-child)::after { display: none; }
@@ -83,10 +75,7 @@
   .command { gap: 9px; padding-left: 12px; }
   .command code, .command > span { padding-block: 8px; }
   .tool-tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); padding: 6px; }
-  .tool-tabs button { padding: 7px 3px; font-size: var(--t2); white-space: normal; line-height: 1.25; border-radius: var(--r1); min-height: 40px; }
-  .tool-tabs button[aria-pressed="true"] { background: var(--tint); color: var(--accent); }
-  .tool-tabs button[aria-pressed="true"]::after { display: none; }
-  .connect-page .page-title h1 { font-size: clamp(26px, 7.8vw, 32px); }
+  .tool-tabs button { padding: 7px 3px; white-space: normal; line-height: 1.25; min-height: 40px; }
   .configurator-title .select-shell { width: 100%; }
   .configurator-body > .between { flex-wrap: wrap; }
   .cursor-config .copy-value .mono { font-size: var(--t1); }
@@ -99,5 +88,4 @@
 }
 @media (max-width: 345px) {
   .connect-page .page-title h1 { padding-right: 62px; font-size: 25px; }
-  .connect-page .page-title::after { width: 58px; }
 }

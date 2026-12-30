@@ -22,11 +22,14 @@ import {
   readdirSync,
   renameSync,
   writeFileSync,
+  rmSync,
 } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import { Networks } from "@stellar/stellar-sdk";
 import { epochAt, epochById } from "./epochs.js";
 import type { EventPage } from "./indexer.js";
+import { StateOwner } from "./state_owner.js";
 import {
   ValidationError,
   canonicalHashHex,
@@ -75,6 +78,7 @@ const DIRECTORIES = ["events", "quality", "audits", "epochs"] as const;
 type Directory = (typeof DIRECTORIES)[number];
 
 export class PointsStore {
+  #owner: StateOwner | undefined;
   readonly #events = new Map<string, Map<string, SettledChannelEvent>>();
   readonly #samples = new Map<string, Map<string, SellerQualitySample>>();
   readonly #audits = new Map<string, EpochAudit>();
@@ -90,6 +94,11 @@ export class PointsStore {
     private readonly dataDir: string,
     readonly networkPassphrase: string = Networks.TESTNET,
   ) {
+    if (existsSync(join(dataDir, "cursor.json"))) {
+      for (const name of DIRECTORIES) {
+        if (!existsSync(join(dataDir, name))) throw new DataDirError("Missing state directory " + name);
+      }
+    }
     for (const path of [dataDir, ...DIRECTORIES.map((name) => join(dataDir, name))]) {
       mkdirSync(path, { recursive: true, mode: 0o700 });
       chmodSync(path, 0o700);
@@ -110,9 +119,60 @@ export class PointsStore {
     });
     this.#load("epochs", (epochId, value) => {
       const record = readRecord(value, "epoch") as unknown as EpochRecord;
+      if (record.epoch_id !== epochId || !Array.isArray(record.sellers) || !Array.isArray(record.buyers) ||
+          !["active", "provisional", "finalized"].includes(record.status)) {
+        throw new DataDirError("Invalid epoch record");
+      }
+      if (record.status === "finalized" && this.#audits.get(epochId)?.auditHashHex !== record.audit_hash) {
+        throw new DataDirError("Finalized points and audit do not match");
+      }
       // Older files do not have the field.
       const finalization_blocked_reason = record.finalization_blocked_reason ?? null;
       this.#epochs.set(epochId, { ...record, finalization_blocked_reason });
+    });
+  }
+
+  /** Services hold this for their whole lifetime. Offline readers can inspect an isolated copy. */
+  static openWriter(dataDir: string, networkPassphrase: string = Networks.TESTNET, requireState = false): PointsStore {
+    if (requireState && !existsSync(join(dataDir, "cursor.json"))) {
+      throw new DataDirError("Missing points checkpoint. Restore before startup");
+    }
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    const owner = new StateOwner(join(dataDir, ".writer"));
+    try {
+      const store = new PointsStore(dataDir, networkPassphrase);
+      store.#owner = owner;
+      return store;
+    } catch (error) {
+      owner.release();
+      throw error;
+    }
+  }
+
+  assertWriter(): void {
+    if (this.#owner) this.#owner.assertCurrent();
+    else if (existsSync(join(this.dataDir, ".writer"))) throw new DataDirError("Another writer owns this state");
+  }
+
+  close(): void {
+    this.#owner?.release();
+  }
+
+  /** Explicit offline initialization. Never rebuild a lost cursor over prior records. */
+  initializeCheckpoint(): void {
+    this.assertWriter();
+    const path = join(this.dataDir, "cursor.json");
+    if (existsSync(path)) {
+      if (this.#legacyCursor) throw new DataDirError("Recover the legacy points cursor before initialization");
+      return;
+    }
+    if (!this.#contracts.length || DIRECTORIES.some((name) => readdirSync(join(this.dataDir, name)).length) ||
+        existsSync(join(this.dataDir, "lifecycle"))) {
+      throw new DataDirError("Missing points cursor in existing state. Restore the original checkpoint");
+    }
+    writeJson(path, {
+      network_passphrase: this.networkPassphrase,
+      cursors: Object.fromEntries(this.#contracts.map((id) => [id, NOTHING_READ])),
     });
   }
 
@@ -219,6 +279,7 @@ export class PointsStore {
   }
 
   #commit(pages: ReadonlyMap<string, EventPage>): number {
+    this.assertWriter();
     const before = this.eventCount;
     const added = [...pages.values()].flatMap((page) => page.events);
     for (const [id, events] of mergeByEpoch(this.#events, added, eventKey, (e) => e.ledgerClosedAtUnix)) {
@@ -322,6 +383,7 @@ export class PointsStore {
   }
 
   #write(directory: Directory, epochId: string, value: unknown): void {
+    this.assertWriter();
     writeJson(join(this.dataDir, directory, `${epochById(epochId).id}.json`), value);
   }
 }
@@ -361,16 +423,21 @@ function readJson(path: string): unknown {
   return JSON.parse(readFileSync(path, "utf8"));
 }
 
-function writeJson(path: string, value: unknown): void {
-  const temporary = `${path}.tmp`;
-  const file = openSync(temporary, "w", 0o600);
+export function writeJson(path: string, value: unknown): void {
+  const temporary = `${path}.${randomBytes(8).toString("hex")}.tmp`;
+  const file = openSync(temporary, "wx", 0o600);
   try {
-    writeFileSync(file, JSON.stringify(value));
-    fsyncSync(file);
-  } finally {
-    closeSync(file);
+    try {
+      writeFileSync(file, JSON.stringify(value));
+      fsyncSync(file);
+    } finally {
+      closeSync(file);
+    }
+    renameSync(temporary, path);
+  } catch (error) {
+    rmSync(temporary, { force: true });
+    throw error;
   }
-  renameSync(temporary, path);
   // The rename itself is only safe once the directory is flushed too.
   const directory = openSync(dirname(path), "r");
   try {

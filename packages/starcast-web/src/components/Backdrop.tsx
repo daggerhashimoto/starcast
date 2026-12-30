@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { ribbonLight, showRibbon } from "./ribbonLight.js";
+import { plateScale, ribbonLight, showRibbon } from "./ribbonLight.js";
 
 // Coordinates of the bright rim in the original 1672 × 941 glass plate.
 const rim = [
@@ -30,7 +30,7 @@ function stardust(base: HTMLCanvasElement) {
   if (!still) return;
   let width = 0, height = 0, scale = 1;
   function resize() {
-    const nextScale = Math.min(devicePixelRatio || 1, 1.25);
+    const nextScale = plateScale(base);
     if (width === base.clientWidth && height === base.clientHeight && scale === nextScale) return;
     scale = nextScale;
     width = base.clientWidth;
@@ -88,7 +88,7 @@ export function Backdrop({ paused }: { paused: boolean }) {
   const plate = useRef<HTMLImageElement>(null);
   const light = useRef<ReturnType<typeof ribbonLight>>(undefined);
   useEffect(() => {
-    const ribbon = ribbonLight(glass.current!, plate.current!);
+    const ribbon = ribbonLight(glass.current!, plate.current!, edgeAt);
     light.current = ribbon;
     const stopDust = stardust(base.current!);
     showRibbon(ribbon);
@@ -100,11 +100,13 @@ export function Backdrop({ paused }: { paused: boolean }) {
   }, []);
   useEffect(() => light.current?.pause(paused), [paused]);
   return (
-    <div className="sc-rim" data-paused={paused} aria-hidden="true">
-      <img ref={plate} src="/starcast/arc.png" alt="" fetchPriority="high" />
-      <canvas ref={glass} hidden />
-      <canvas ref={base} className="sc-grain" />
-      <div className="sc-glint" />
+    <div className="sc-backdrop" aria-hidden="true">
+      <div className="sc-rim" data-paused={paused}>
+        <img ref={plate} src="/starcast/arc.png" alt="" fetchPriority="high" />
+        <canvas ref={glass} hidden />
+        <canvas ref={base} className="sc-grain" />
+        <div className="sc-glint" />
+      </div>
     </div>
   );
 }

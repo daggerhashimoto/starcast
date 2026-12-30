@@ -10,19 +10,22 @@
  */
 
 import { bytesToHex, canonicalJson, randomBytes, sha256Hex, utf8Length } from "./bytes.js";
+import type { BillingObserver, BillingUpdate } from "./activity.js";
 import { E2EE_HEADER, E2eeError, type E2eeTurn, encryptInferRequest, startE2eeCall } from "./e2ee.js";
 import type { MessageSigner } from "./ed25519.js";
 import { InsufficientFundsError, ReceiptError, ReplyError, SellerResponseError } from "./errors.js";
 import { AUTH_HEADER, RESERVE_HEADER, VOUCHER_HEADER, encodeHeaderJson } from "./headers.js";
 import { type SignedOfferingManifest, verifyManifest } from "./manifest.js";
+import { materialTerms, processorLabel, serviceTier } from "./market.js";
+import { MAX_RESERVE_STROOPS, type TurnApproval } from "./turn_budget.js";
 import {
   type PricingNusd,
   type Usage,
   maxBillableInputTokens,
+  maxTurnNanodollars,
   nanodollarsToStroopsCeil,
   totalInputTokens,
   totalOutputTokens,
-  turnCeilingNanodollars,
   turnNanodollars,
 } from "./metering.js";
 import {
@@ -85,7 +88,8 @@ export interface BrowserBuyerChannelOptions {
   domain: WireDomain;
   directoryUrl: string;
   /** The seller's current manifest as the directory has it. The channel checks it itself. */
-  fetchManifest: () => Promise<unknown>;
+  fetchManifest: (serviceId?: string) => Promise<unknown>;
+  observe?: BillingObserver;
   funding: ChannelFunding;
   /** Top-ups stop here. */
   maxReserveStroops?: bigint;
@@ -110,6 +114,9 @@ export interface TurnOptions {
   requireE2ee?: boolean;
   /** What the buyer agreed to. The turn is refused as `price_changed` if the seller's manifest differs. */
   pricing?: PricingNusd;
+  approval?: TurnApproval;
+  threadId?: string;
+  messageId?: string;
 }
 
 interface Delivered {
@@ -139,7 +146,7 @@ interface ReadReply {
 }
 
 /** 5 USDC. Whatever a seller asks for, no more than this is locked for it. */
-export const DEFAULT_MAX_RESERVE_STROOPS = 50_000_000n;
+export const DEFAULT_MAX_RESERVE_STROOPS = MAX_RESERVE_STROOPS;
 /** About ten minutes. */
 export const DEADLINE_AHEAD_LEDGERS = 120;
 const MAX_PAYMENT_STEPS = 5;
@@ -244,6 +251,17 @@ export class BrowserBuyerChannel {
     return this.#reservedStroops;
   }
 
+  /** Includes outstanding requests, even when the stream stopped before its receipt. */
+  get committedNusd(): bigint {
+    return [...this.#turns.values()].reduce((sum, turn) => sum + turn.ceilingNusd,
+      [...this.#waiting.values()].reduce((sum, receipt) => sum + BigInt(receipt.turn_nusd), this.#cumulativeNusd));
+  }
+
+  async #record(change: BillingUpdate): Promise<void> {
+    // Local reporting must not turn a completed operation into a retryable failure.
+    try { await this.#options.observe?.(change); } catch { /* Signing and settlement are independent of storage. */ }
+  }
+
   /** The highest voucher signed so far. It pays every receipt up to its `seq`. */
   get voucher(): SignedSpendingAuth | null {
     return this.#voucher;
@@ -257,6 +275,16 @@ export class BrowserBuyerChannel {
   /** The seller was sent the signed reserve, with which it can open this channel on the ledger. */
   get isReserveSent(): boolean {
     return this.#reserveSent;
+  }
+
+  /** The first request left the buyer, but no response established this reserve. */
+  get isReserveUnconfirmed(): boolean {
+    return this.#reserveSent && !this.#opened;
+  }
+
+  /** Only BuyerSession may call this after matching the live ledger record. */
+  confirmReserveOnLedger(): void {
+    if (this.isReserveUnconfirmed) this.#opened = true;
   }
 
   /** The seller may have locked money for this channel, and has not said that it is closed. */
@@ -307,6 +335,12 @@ export class BrowserBuyerChannel {
     }
     const pricing = offering.pricing_nusd;
     if (options.pricing && canonicalJson(options.pricing) !== canonicalJson(pricing)) throw priceChanged();
+    const { approval } = options;
+    if (approval && (approval.terms !== materialTerms(this.#manifest, offering) ||
+        (approval.channelId !== null && approval.channelId !== this.channelIdHex))) throw priceChanged();
+    const limit = approval ? approval.reviewedLockStroops + approval.maxAdditionalLockStroops
+      : DEFAULT_MAX_RESERVE_STROOPS;
+    if (this.#reservedStroops > limit) throw priceChanged();
 
     let requestId = newRequestId();
     let hasNewKey = false;
@@ -315,7 +349,7 @@ export class BrowserBuyerChannel {
       for (let step = 1; ; step++) {
         let call: { events: AsyncGenerator<StreamEvent>; e2ee?: E2eeTurn };
         try {
-          call = await this.#send({ request_id: requestId, ...request }, pricing, signal);
+          call = await this.#send({ request_id: requestId, ...request }, pricing, options, limit);
         } catch (err) {
           // Whatever the error says, the turn stays in `#turns`: it may have run, and its receipt may
           // still come. A buyer who had forgotten it could not pay it, nor anything after it.
@@ -327,19 +361,21 @@ export class BrowserBuyerChannel {
               await this.#payUnpaid(err, signal);
               continue;
             case "top_up_required":
-              await this.#cover(readAmount(err.details.required_reserved_stroops), signal);
+              await this.#cover(readAmount(err.details.required_reserved_stroops), signal, limit);
               continue;
             case "reserve_required":
-              if (!this.#opened || hasSentReserveAgain) throw err;
+              if (!this.#opened || hasSentReserveAgain || (approval && approval.reviewedLockStroops > 0n)) throw err;
               // The seller has lost the channel, or has never opened it.
               this.#opened = false;
               hasSentReserveAgain = true;
               continue;
             case "encryption_key_rotated":
-              if (hasNewKey) throw err;
+              // A fresh ID could produce a second bill. One consent covers only one request.
+              if (hasNewKey || approval) throw err;
               hasNewKey = true;
               await this.#adoptNewKey(err, request.service_id, pricing);
               // Nobody signs this refusal, so the request may have been taken all the same.
+              await this.#record({ requestId, stage: "interrupted" });
               this.#stopTurn(requestId);
               requestId = newRequestId();
               continue;
@@ -350,14 +386,20 @@ export class BrowserBuyerChannel {
         yield* this.#follow(requestId, request.max_output_tokens, call.events, call.e2ee, signal);
         return;
       }
+    } catch (err) {
+      await this.#record({ requestId, stage: err instanceof ReceiptError ? "disputed"
+        : err instanceof SellerResponseError || !this.#turns.has(requestId) ? "refused" : "interrupted" });
+      this.#stopTurn(requestId);
+      throw err;
     } finally {
+      if (this.#turns.get(requestId)?.isRunning) await this.#record({ requestId, stage: "interrupted" });
       this.#stopTurn(requestId);
     }
   }
 
   #checkE2ee(requireE2ee: boolean): void {
     if (requireE2ee && !this.isEncrypted) {
-      throw new E2eeError("downgraded", "This seller publishes no encryption key, so it cannot be sent encrypted requests");
+      throw new E2eeError("downgraded", "This seller hasn’t provided an encryption key. Choose a seller that supports encrypted requests.");
     }
   }
 
@@ -369,8 +411,10 @@ export class BrowserBuyerChannel {
   async #send(
     request: CanonicalInferRequest,
     pricing: PricingNusd,
-    signal?: AbortSignal,
+    options: TurnOptions,
+    limit: bigint,
   ): Promise<{ events: AsyncGenerator<StreamEvent>; e2ee?: E2eeTurn }> {
+    const { signal, approval, threadId, messageId } = options;
     const requestId = request.request_id;
     const plaintext = JSON.stringify(request);
     const bodyBytes = utf8Length(plaintext);
@@ -380,12 +424,27 @@ export class BrowserBuyerChannel {
       serviceId: request.service_id,
       maxOutputTokens: request.max_output_tokens,
       pricing,
-      ceilingNusd: turnCeilingNanodollars(bodyBytes, request.max_output_tokens, pricing),
+      ceilingNusd: maxTurnNanodollars(bodyBytes, request.max_output_tokens, pricing),
       isRunning: true,
     };
+    const cap = nanodollarsToStroopsCeil(turn.ceilingNusd);
+    const offered = this.#manifest.offerings.find(o => o.service_id === request.service_id);
+    if (!offered || (approval && (cap > approval.maxTurnStroops ||
+        approval.terms !== materialTerms(this.#manifest, offered)))) throw priceChanged();
     this.#turns.set(requestId, turn);
     // A reserve that is not open yet cannot be raised.
-    if (this.#opened) await this.#cover(0n, signal);
+    try {
+      if (this.#opened) await this.#cover(0n, signal, limit, !!approval);
+      else if (approval && nanodollarsToStroopsCeil(this.committedNusd) > this.#reservedStroops) {
+        if (this.isReserveUnconfirmed) {
+          throw new ReplyError("reserve_unconfirmed", "Check the previous reserve in Activity → Channels before sending a larger request.");
+        }
+        throw priceChanged();
+      }
+    } catch (error) {
+      if (!turn.requestHashes.length) this.#turns.delete(requestId);
+      throw error;
+    }
 
     const call = await this.#startEncryption(requestId);
     const body = call ? await encryptInferRequest(call.turn.keys.reqKey, call.turn.context, plaintext) : plaintext;
@@ -400,6 +459,12 @@ export class BrowserBuyerChannel {
     if (this.#voucher && this.#paidSeq < this.#seq) {
       headers[VOUCHER_HEADER] = encodeHeaderJson(spendingAuthToJson(this.#options.domain, this.#voucher));
     }
+    signal?.throwIfAborted();
+    await this.#record({ requestId, stage: "submitted", startedAt: (this.#options.now ?? Date.now)(), serviceId: request.service_id,
+      sellerPk: this.sellerPkHex, channelId: this.channelIdHex, encrypted: !!call, processors: processorLabel(offered),
+      tier: serviceTier(offered, !!call),
+      maxStroops: cap.toString(), lockedStroops: this.#reservedStroops.toString(),
+      ...(threadId ? { threadId } : {}), ...(messageId ? { messageId } : {}) });
     signal?.throwIfAborted();
     this.#reserveSent = true;
     const events = await this.#connection.infer({
@@ -425,23 +490,28 @@ export class BrowserBuyerChannel {
     const toolCalls = new Set<number>();
     let bytes = 0;
     let isDone = false;
+    let received = false;
     for await (const event of events) {
       if (isDone && event.type !== "receipt" && event.type !== "error") {
-        throw new ReplyError("bad_stream", "The seller went on after the end of its reply");
+        throw new ReplyError("bad_stream", "The seller kept sending data after the reply ended.");
       }
       bytes += EVENT_BYTES;
       switch (event.type) {
         case "delta":
+          if (!received) {
+            await this.#record({ requestId, stage: "receiving" });
+            received = true;
+          }
           bytes += countDelivered(event, delivered, toolCalls);
           if (bytes > maxBytes) {
-            throw new ReplyError("reply_too_long", "The seller sent far more than was asked for");
+            throw new ReplyError("reply_too_long", "The seller exceeded the reply limit.");
           }
           hasher.add(event);
           yield event;
           break;
         case "usage":
           if (bytes > maxBytes) {
-            throw new ReplyError("reply_too_long", "The seller sent far more than was asked for");
+            throw new ReplyError("reply_too_long", "The seller exceeded the reply limit.");
           }
           yield event;
           break;
@@ -518,12 +588,12 @@ export class BrowserBuyerChannel {
    */
   async #adoptNewKey(refusal: SellerResponseError, serviceId?: string, pricing?: PricingNusd): Promise<void> {
     const old = this.#manifest;
-    const fresh = await verifyManifest(await this.#options.fetchManifest(), {
+    const fresh = await verifyManifest(await this.#options.fetchManifest(serviceId), {
       nowUnix: this.#nowUnix(),
       allowLocalEndpoints: this.#options.allowLocalEndpoints ?? false,
     });
     if (fresh.seller_ed25519_pk !== old.seller_ed25519_pk) {
-      throw new E2eeError("bad_key", "The directory returned another seller's manifest");
+      throw new E2eeError("bad_key", "The offer came from a different seller. Check your selection.");
     }
     if (fresh.encryption_x25519_pk === undefined) {
       throw new E2eeError("downgraded", "The seller no longer publishes an encryption key. Nothing was sent in plain text.");
@@ -534,7 +604,9 @@ export class BrowserBuyerChannel {
     }
     if (serviceId !== undefined) {
       const offering = fresh.offerings.find((o) => o.service_id === serviceId);
-      if (!offering || canonicalJson(offering.pricing_nusd) !== canonicalJson(pricing)) {
+      const previous = old.offerings.find((o) => o.service_id === serviceId);
+      if (!offering || !previous || materialTerms(fresh, offering) !== materialTerms(old, previous) ||
+          canonicalJson(offering.pricing_nusd) !== canonicalJson(pricing)) {
         throw priceChanged();
       }
     }
@@ -571,6 +643,7 @@ export class BrowserBuyerChannel {
         if (reply && receipt.response_hash !== reply.responseHash) {
           throw this.#dispute("The reply was changed on its way here");
         }
+        if (reply) await this.#record({ requestId: receipt.request_id, stage: "checked", receipt, responseChecked: true });
         return;
       }
       const turn = this.#turns.get(receipt.request_id);
@@ -579,11 +652,12 @@ export class BrowserBuyerChannel {
       const problem = this.#problemWith(receipt, turn, reply);
       if (problem) throw this.#dispute(problem);
       if (seq <= this.#seq || this.#waiting.has(seq)) {
-        throw this.#dispute("The receipt has the number of an earlier one");
+        throw this.#dispute("The receipt reused an earlier sequence number.");
       }
       this.#accepted.set(receipt.request_id, receipt.sig);
       this.#turns.delete(receipt.request_id);
       this.#waiting.set(seq, receipt);
+      await this.#record({ requestId: receipt.request_id, stage: "checked", receipt, responseChecked: !!reply });
 
       for (let next = this.#waiting.get(this.#seq + 1n); next; next = this.#waiting.get(this.#seq + 1n)) {
         await this.#signFor(next);
@@ -596,17 +670,18 @@ export class BrowserBuyerChannel {
     const { usage } = receipt;
     if (receipt.channel_id !== this.channelIdHex) return "The receipt is for another channel";
     if (receipt.service_id !== turn.serviceId) return "The receipt is for another model";
-    if (!turn.requestHashes.includes(receipt.request_hash)) return "The receipt is for another request body";
+    if (!turn.requestHashes.includes(receipt.request_hash)) return "The receipt doesn’t match the message you sent.";
     if (reply && receipt.response_hash !== reply.responseHash) return "The reply was changed on its way here";
     if (canonicalJson(receipt.pricing_nusd) !== canonicalJson(turn.pricing)) {
-      return "The receipt uses other prices than the seller's manifest";
+      return "The receipt uses different prices from the seller’s signed offer.";
     }
     if (BigInt(receipt.turn_nusd) !== turnNanodollars(usage, turn.pricing)) {
       return "The receipt's cost does not match its token counts";
     }
-    if (totalOutputTokens(usage) > turn.maxOutputTokens) return "The receipt bills more output than was asked for";
+    if (BigInt(receipt.turn_nusd) > turn.ceilingNusd) return "The receipt exceeds the approved maximum";
+    if (totalOutputTokens(usage) > turn.maxOutputTokens) return "The seller billed more output tokens than you allowed.";
     if (totalInputTokens(usage) > maxBillableInputTokens(turn.bodyBytes)) {
-      return "The receipt bills more input than was sent";
+      return "The seller billed more input tokens than you sent.";
     }
     if (reply && billsUnseenOutput(usage, reply.delivered)) {
       return `The receipt bills ${usage.output_tokens} output tokens for a reply of ${reply.delivered.visible} bytes`;
@@ -620,7 +695,7 @@ export class BrowserBuyerChannel {
     if (BigInt(receipt.cumulative_nusd) !== cumulativeNusd || BigInt(receipt.cumulative_amount_stroops) !== amount) {
       throw this.#dispute("The receipt's running total does not match this channel");
     }
-    if (amount > this.#reservedStroops) throw this.#dispute("The receipt is above the channel's reserve");
+    if (amount > this.#reservedStroops) throw this.#dispute("The bill exceeds the USDC reserved for this seller.");
     const seq = BigInt(receipt.seq);
     const voucher = await signSpendingAuth(this.#options.signer, this.#options.domain, {
       channelIdHex: this.channelIdHex,
@@ -632,6 +707,7 @@ export class BrowserBuyerChannel {
     this.#cumulativeNusd = cumulativeNusd;
     this.#seq = seq;
     this.#voucher = voucher;
+    await this.#record({ requestId: receipt.request_id, stage: "authorized" });
   }
 
   /** Sends the highest voucher. Sending it again is harmless. */
@@ -659,20 +735,21 @@ export class BrowserBuyerChannel {
   }
 
   /** Raises the reserve if it does not cover the turns that are running, or what the seller asks for. */
-  #cover(askedStroops: bigint, signal?: AbortSignal): Promise<void> {
+  #cover(askedStroops: bigint, signal?: AbortSignal, approvedLimit = DEFAULT_MAX_RESERVE_STROOPS, includePending = false): Promise<void> {
     return this.#exclusive(async () => {
       const running = [...this.#turns.values()].filter((turn) => turn.isRunning);
-      const held = running.reduce((sum, turn) => sum + turn.ceilingNusd, this.#cumulativeNusd);
+      const held = includePending ? this.committedNusd : running.reduce((sum, turn) => sum + turn.ceilingNusd, this.#cumulativeNusd);
       const needed = max(nanodollarsToStroopsCeil(held), askedStroops);
       if (needed <= this.#reservedStroops) return;
       const { funding, maxReserveStroops = DEFAULT_MAX_RESERVE_STROOPS } = this.#options;
       const [ledger, available] = await Promise.all([funding.latestLedger(), funding.availableStroops()]);
-      const limit = min(maxReserveStroops, this.#reservedStroops + available);
+      if (approvedLimit < maxReserveStroops && needed > approvedLimit) throw priceChanged();
+      const limit = min(approvedLimit, min(maxReserveStroops, this.#reservedStroops + available));
       if (needed > limit) {
         throw new InsufficientFundsError(
           limit === maxReserveStroops
-            ? "This request would take more than one seller may reserve"
-            : "The deposit does not cover this request. Add USDC to it.",
+            ? "This request exceeds the amount one seller can reserve. Shorten it or lower the output limit."
+            : "You need more USDC for this request. Add funds in Wallet.",
           needed - this.#reservedStroops,
           max(limit - this.#reservedStroops, 0n),
         );

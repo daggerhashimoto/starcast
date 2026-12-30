@@ -340,6 +340,67 @@ function joinTexts(value: unknown, label: string): string {
     .join("\n");
 }
 
+interface FunctionName { name: string; namespace: string }
+
+/** Sellers support flat function names. Length-prefix the group to keep underscores
+ * unambiguous, and decode only names declared on this particular request. */
+function scopedName(namespace: string, name: string): string {
+  return readToolName(`ns${namespace.length}_${namespace}_${name}`, "qualified function name");
+}
+
+function responseTools(raw: unknown, dropped: string[]) {
+  const aliases = new Map<string, FunctionName>();
+  const seen = new Set<string>();
+  const tools: ToolSpec[] = [];
+  let expanded = 0;
+  function add(fn: ToolSpec) {
+    if (tools.length === MAX_TOOLS) throw new ValidationError("Too many functions across tool groups");
+    if (seen.has(fn.name)) throw new ValidationError("Ambiguous function name in tools");
+    seen.add(fn.name);
+    tools.push(fn);
+  }
+  for (const [i, entry] of (optional(raw, v => readArray(v, "tools", MAX_TOOLS)) ?? []).entries()) {
+    const label = `tools[${i}]`;
+    const tool = readRecord(entry, label);
+    if (tool.type === "function") {
+      if (tool.namespace != null || tool.defer_loading) throw new ValidationError("Declare ordinary functions directly or inside a namespace");
+      add(readFunctionTool(tool, label));
+    } else if (tool.type === "namespace") {
+      if (Object.keys(tool).some(k => !["type", "name", "description", "tools"].includes(k))) {
+        throw new ValidationError("Unsupported namespace option");
+      }
+      const namespace = readToolName(tool.name, label + ".name");
+      const description = readText(tool.description, label + ".description");
+      const members = readArray(tool.tools, label + ".tools", MAX_TOOLS);
+      expanded += members.length * description.length;
+      if (!members.length || expanded > 1_048_576) throw new ValidationError("Empty or oversized tool group");
+      for (const [j, value] of members.entries()) {
+        const member = `${label}.tools[${j}]`;
+        const def = readRecord(value, member);
+        if (def.type !== "function" || Object.keys(def).some(k =>
+          !["type", "name", "description", "parameters", "strict"].includes(k))) {
+          throw new ValidationError("Only ordinary functions are supported inside a namespace");
+        }
+        const fn = readFunctionTool(def, member);
+        const name = scopedName(namespace, fn.name);
+        add({ ...fn, name, description: [description, fn.description].filter(Boolean).join("\n") });
+        aliases.set(name, { namespace, name: fn.name });
+      }
+    } else dropped.push(`tool of type "${String(tool.type)}"`);
+  }
+  function resolve(call: JsonRecord, label: string): string {
+    const name = readToolName(call.name, label + ".name");
+    if (call.namespace == null) {
+      if (aliases.has(name)) throw new ValidationError("Missing namespace on a grouped function");
+      return name;
+    }
+    const flat = scopedName(readToolName(call.namespace, label + ".namespace"), name);
+    if (!aliases.has(flat)) throw new ValidationError("Unknown namespaced function");
+    return flat;
+  }
+  return { tools, aliases, resolve };
+}
+
 export function parseResponsesRequest(body: unknown): ClientRequest {
   const raw = readRecord(body, "request");
   const model = readString(raw.model, "model");
@@ -351,6 +412,7 @@ export function parseResponsesRequest(body: unknown): ClientRequest {
   if (raw.background === true) throw new ValidationError("background is not supported");
 
   const dropped: string[] = [];
+  const { tools, aliases, resolve } = responseTools(raw.tools, dropped);
   const conversation = new Conversation();
   const instructions = optional(raw.instructions, (v) => readText(v, "instructions"));
   if (instructions) conversation.add("system", textBlock(instructions));
@@ -385,7 +447,7 @@ export function parseResponsesRequest(body: unknown): ClientRequest {
           {
             type: "tool_call",
             id: readString(item.call_id, `${label}.call_id`),
-            name: readToolName(item.name, `${label}.name`),
+            name: resolve(item, label),
             arguments: readText(item.arguments ?? "", `${label}.arguments`),
           },
         ]);
@@ -406,17 +468,11 @@ export function parseResponsesRequest(body: unknown): ClientRequest {
   });
   conversation.add("user", images);
 
-  const tools = optional(raw.tools, (v) => readArray(v, "tools", MAX_TOOLS))?.flatMap((entry, i) => {
-    const tool = readRecord(entry, `tools[${i}]`);
-    if (tool.type === "function") return [readFunctionTool(tool, `tools[${i}]`)];
-    dropped.push(`tool of type "${String(tool.type)}"`);
-    return [];
-  });
   const toolChoice = optional(raw.tool_choice, (v): ToolChoice => {
     if (typeof v === "string") return readChoiceWord(v);
     const choice = readRecord(v, "tool_choice");
     if (choice.type === "allowed_tools") return readChoiceWord(readString(choice.mode, "tool_choice.mode"));
-    return { name: readToolName(choice.name, "tool_choice.name") };
+    return { name: resolve(choice, "tool_choice") };
   });
   const format = optional(raw.text, (v) => {
     const wanted = optional(readRecord(v, "text").format, (f) => readRecord(f, "text.format"));
@@ -443,7 +499,7 @@ export function parseResponsesRequest(body: unknown): ClientRequest {
     }),
     ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
     dropped,
-    encoder: new ResponsesEncoder(model, raw),
+    encoder: new ResponsesEncoder(model, raw, aliases),
   };
 }
 
@@ -976,6 +1032,7 @@ class ResponsesEncoder implements ReplyEncoder {
   constructor(
     private readonly model: string,
     private readonly request: JsonRecord,
+    private readonly aliases: ReadonlyMap<string, FunctionName>,
   ) {}
 
   start(): string {
@@ -1023,7 +1080,7 @@ class ResponsesEncoder implements ReplyEncoder {
     // Each event takes the next number when it is built, so they are built in their order.
     const events: string[] = [];
     if (block.kind === "tool_call") {
-      const done = { item_id, output_index, name: block.name, arguments: block.arguments };
+      const done = { item_id, output_index, name: item.name, arguments: block.arguments };
       events.push(this.#event("response.function_call_arguments.done", done));
     } else {
       const at = { item_id, output_index, content_index: 0 };
@@ -1082,7 +1139,8 @@ class ResponsesEncoder implements ReplyEncoder {
           encrypted_content: block.signature || null,
         };
       case "tool_call":
-        return { id, type: "function_call", status, call_id: block.id, name: block.name, arguments: block.arguments };
+        return { id, type: "function_call", status, call_id: block.id,
+          ...(this.aliases.get(block.name) ?? { name: block.name }), arguments: block.arguments };
     }
   }
 

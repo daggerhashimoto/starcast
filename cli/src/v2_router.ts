@@ -21,6 +21,9 @@ import {
   readAmount,
 } from "./v2_channel.js";
 import { E2eeError, checkEncryptable } from "./v2_e2ee.js";
+import { type BudgetJournal, type StrictRequest, requestId } from "./v2_journal.js";
+import { type ClientName, type Decision, decisionTrace, effectiveProfile, evaluate, evaluateForClient } from "./v2_market.js";
+import { MarketError } from "./v2_market_store.js";
 import {
   type CanonicalInferRequest,
   type DeltaEvent,
@@ -48,7 +51,9 @@ import {
   maxBillableInputTokens,
   nanodollarsToStroopsCeil,
   readArray,
+  readInteger,
   readRecord,
+  readString,
   turnCeilingNanodollars,
 } from "./v2_wire.js";
 
@@ -67,9 +72,24 @@ export interface OfferingFilter {
 /** Where sellers come from. The first version asks a directory; a DHT can later replace it. */
 export interface DiscoveryAdapter {
   query(filter: OfferingFilter): Promise<SellerCandidate[]>;
+  catalog?(filter: OfferingFilter): Promise<Catalog>;
   /** The base URL of a seller's three operations. */
   endpointOf(candidate: SellerCandidate): string;
 }
+
+export interface Catalog {
+  candidates: SellerCandidate[];
+  coverage: {
+    status: "complete" | "legacy";
+    fetched_at_unix: number;
+    generated_at_unix: number | null;
+    total: number | null;
+    received: number;
+    rejected: number;
+  };
+}
+
+class SnapshotExpired extends Error {}
 
 export class DirectoryError extends Error {
   constructor(message: string) {
@@ -80,6 +100,7 @@ export class DirectoryError extends Error {
 
 const DIRECTORY_TIMEOUT_MS = 15_000;
 const MAX_DIRECTORY_REPLY_BYTES = 32 * 1024 * 1024;
+const MAX_CATALOG_ROWS = 10_000;
 
 /** `starcast-directory` over HTTP. */
 export class DirectoryDiscoveryAdapter implements DiscoveryAdapter {
@@ -95,42 +116,114 @@ export class DirectoryDiscoveryAdapter implements DiscoveryAdapter {
 
   /** Leaves out each entry whose signed manifest does not back up what the directory says. */
   async query(filter: OfferingFilter): Promise<SellerCandidate[]> {
+    return (await this.catalog(filter)).candidates;
+  }
+
+  async catalog(filter: OfferingFilter): Promise<Catalog> {
+    try {
+      return await this.#scan(filter);
+    } catch (err) {
+      if (!(err instanceof SnapshotExpired)) throw err;
+      return this.#scan(filter).catch(() => {
+        throw new DirectoryError("The directory snapshot changed. Refresh before choosing a seller.");
+      });
+    }
+  }
+
+  async #scan(filter: OfferingFilter): Promise<Catalog> {
     const params = new URLSearchParams();
     for (const [name, value] of Object.entries(filter)) {
       if (value !== undefined) params.set(name, String(value));
     }
-    let reply: unknown;
-    try {
+    const signal = AbortSignal.timeout(DIRECTORY_TIMEOUT_MS);
+    const entries = new Map<string, SellerCandidate>();
+    const cursors = new Set<string>();
+    let id: string | undefined, expires: number | undefined, network: string | undefined;
+    let generated: number | null = null;
+    let total: number | null = null;
+    let received = 0, rejected = 0, size = 0;
+    do {
       const response = await fetch(`${this.#baseUrl}/v1/offerings?${params}`, {
         headers: { accept: "application/json", "user-agent": "starcast-cli" },
-        redirect: "error",
-        signal: AbortSignal.timeout(DIRECTORY_TIMEOUT_MS),
-      });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        redirect: "error", signal,
+      }).catch(() => { throw new DirectoryError("The seller directory did not answer."); });
+      if (!response.ok) {
+        await response.body?.cancel();
+        if (response.status === 409) throw new SnapshotExpired();
+        throw new DirectoryError(`The seller directory did not answer: HTTP ${response.status}.`);
+      }
       const chunks: Uint8Array[] = [];
-      let size = 0;
       for await (const chunk of response.body ?? []) {
         size += chunk.length;
-        if (size > MAX_DIRECTORY_REPLY_BYTES) throw new Error("the reply is too long");
+        if (size > MAX_DIRECTORY_REPLY_BYTES) throw new DirectoryError("The seller catalog is too large.");
         chunks.push(chunk);
       }
-      reply = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    } catch (err) {
-      throw new DirectoryError(`The seller directory ${this.#baseUrl} did not answer: ${errorText(err)}`);
-    }
-    const options = {
-      nowUnix: Math.floor(Date.now() / 1000),
-      allowLocalEndpoints: this.options.allowLocalEndpoints ?? false,
-    };
-    return readArray(readRecord(reply, "offerings reply").offerings, "offerings", 10_000).flatMap(
-      (entry) => readCandidate(entry, options) ?? [],
-    );
+      const reply = readRecord(parseCatalogPage(Buffer.concat(chunks)), "offerings reply");
+      const list = readArray(reply.offerings, "offerings", MAX_CATALOG_ROWS);
+      const nowUnix = Math.floor(Date.now() / 1000);
+      const created = reply.generated_at_unix === undefined ? null : readInteger(reply.generated_at_unix, "generated_at_unix");
+      if (reply.snapshot_id !== undefined || id !== undefined || reply.next_cursor !== undefined || reply.complete !== undefined) {
+        const snapshot = readString(reply.snapshot_id, "snapshot_id", 256);
+        const count = readInteger(reply.total, "total", 0, MAX_CATALOG_ROWS);
+        const until = readInteger(reply.expires_at_unix, "expires_at_unix");
+        const chain = readString(reply.settlement_chain, "settlement_chain", 128);
+        if (id !== undefined && (id !== snapshot || total !== count || generated !== created ||
+            expires !== until || network !== chain)) throw new SnapshotExpired();
+        if (reply.offset !== received || received + list.length > count || created === null ||
+            created > nowUnix + 60 || until <= nowUnix || until <= created) {
+          throw new SnapshotExpired();
+        }
+        network = chain;
+        expires = until;
+        id = snapshot;
+        total = count;
+        if (reply.next_cursor === null) {
+          if (reply.complete !== true || received + list.length !== total) throw new SnapshotExpired();
+        } else {
+          const cursor = readString(reply.next_cursor, "next_cursor", 2_048);
+          if (reply.complete !== false || !list.length || cursors.has(cursor) || cursors.size >= 1_000) {
+            throw new DirectoryError("The directory did not provide complete catalog coverage.");
+          }
+          cursors.add(cursor);
+          params.set("cursor", cursor);
+        }
+      }
+      generated = created;
+      for (const entry of list) {
+        const candidate = readCandidate(entry, { nowUnix, allowLocalEndpoints: this.options.allowLocalEndpoints });
+        if (!candidate || (network && !candidate.manifest.settlement_chains.some((item) => item === network))) {
+          rejected++;
+          continue;
+        }
+        const key = offeringKey(candidate);
+        const previous = entries.get(key);
+        if (!previous || previous.manifest.issued_at_unix < candidate.manifest.issued_at_unix) entries.set(key, candidate);
+        else if (previous.manifest.issued_at_unix === candidate.manifest.issued_at_unix &&
+                 previous.manifest.sig !== candidate.manifest.sig) throw new SnapshotExpired();
+      }
+      received += list.length;
+      if (reply.next_cursor == null) break;
+    } while (true);
+    const now = Math.floor(Date.now() / 1000);
+    const candidates = [...entries.values()].filter((row) => manifestExpiresAt(row.manifest) > now);
+    return { candidates, coverage: {
+      status: id === undefined ? "legacy" : "complete", fetched_at_unix: now,
+      generated_at_unix: generated, total, received, rejected,
+    } };
   }
 
   endpointOf(candidate: SellerCandidate): string {
     const direct = candidate.manifest.endpoint_url;
     return direct ? `${direct}/v1` : `${this.#baseUrl}/v1/route/${candidate.seller_id}`;
   }
+}
+
+function parseCatalogPage(body: Buffer): unknown {
+    try {
+      return JSON.parse(body.toString("utf8"));
+    } catch {
+      throw new DirectoryError("The seller directory did not return JSON.");
+    }
 }
 
 /** The most that a directory lists at once. */
@@ -337,6 +430,8 @@ export interface RouteRequest {
   mode?: RouteMode;
   maxPriceInputNusd?: number;
   maxPriceOutputNusd?: number;
+  /** Supplied by the local proxy after authentication, never parsed from a client body. */
+  strict?: StrictRequest;
 }
 
 export interface SellerFailure {
@@ -388,6 +483,7 @@ export interface RoutedReply {
   serviceId: string;
   /** Whether the request and this reply were encrypted between buyer and seller. */
   encrypted: boolean;
+  requestId?: string;
   /** Usage known when the first token came, for formats that report input first. */
   usage: Usage;
   /**
@@ -406,6 +502,7 @@ export interface V2RouterOptions {
   mode?: RouteMode;
   /** Used for a model that no seller offers. */
   defaultModel?: string;
+  journal?: BudgetJournal;
   maxPriceInputNusd?: number;
   maxPriceOutputNusd?: number;
   /**
@@ -459,6 +556,12 @@ interface Progress {
   /** A seller, or the directory on the way to it, was sent the request at least once. */
   sent: boolean;
   failures: SellerFailure[];
+  strict?: {
+    request: StrictRequest;
+    journal: BudgetJournal;
+    trace: ReturnType<typeof decisionTrace>;
+    id?: string;
+  };
 }
 
 const canEncrypt = ({ manifest }: SellerCandidate): boolean => manifest.encryption_x25519_pk !== undefined;
@@ -484,8 +587,113 @@ export class V2Router {
   }
 
   /** Every offering that this buyer could pay for. */
-  async offerings(): Promise<SellerCandidate[]> {
+  async offerings(client?: ClientName): Promise<SellerCandidate[]> {
+    if (this.#options.journal) {
+      const profile = this.#policy();
+      const candidates = await this.#options.discovery.query({ model: profile.service_id });
+      return candidates.filter((c) => !evaluateForClient(c, profile, client).excluded.length && this.breaker.stateOf(c.seller_id) !== "banned");
+    }
     return this.#encryptable(await this.#lookUp(undefined));
+  }
+
+  get journal(): BudgetJournal | undefined {
+    return this.#options.journal;
+  }
+
+  #policy(request?: RouteRequest) {
+    return effectiveProfile(this.journal!.profile!, {
+      mode: this.#options.mode === "tee_only" ? "tee_only" : request?.mode,
+      maxInputRate: lowest(request?.maxPriceInputNusd, this.#options.maxPriceInputNusd),
+      maxOutputRate: lowest(request?.maxPriceOutputNusd, this.#options.maxPriceOutputNusd),
+    });
+  }
+
+  /** Every strict decision uses a fresh directory traversal. Its cache cannot authorize spending. */
+  async #strictRows(request: RouteRequest, canonical: CanonicalInferRequest): Promise<Decision[]> {
+    const profile = this.journal!.profile!;
+    const strict = request.strict!;
+    const candidates = await this.#options.discovery.query({ model: profile.service_id }).catch(() => {
+      throw new RouteError(503, "directory_unavailable", "Refresh the seller directory. Nothing was sent.");
+    });
+    const policy = this.#policy(request);
+    return candidates.map((c) => {
+      const row = evaluate(c, policy, canonical);
+      if (strict.pinnedSeller && c.seller_id !== strict.pinnedSeller) row.excluded.push("seller_pin");
+      if (this.breaker.stateOf(c.seller_id) === "banned") row.excluded.push("wrong_receipt");
+      return row;
+    });
+  }
+
+  async #strictInfer(request: RouteRequest, signal?: AbortSignal): Promise<RoutedReply> {
+    const journal = this.journal!;
+    const profile = journal.profile;
+    const strict = request.strict;
+    if (!profile || !strict) throw new MarketError("tool_required", "A scoped tool key is required.", 401);
+    const { tool } = strict.principal;
+    if (request.model !== profile.service_id || this.#options.chain !== profile.network) {
+      throw new MarketError("model_mismatch", "Use the exact profile model and network.");
+    }
+    const history = request.prompt.messages.some((m) => m.role === "assistant" || m.role === "tool")
+      || request.prompt.messages.filter((m) => m.role === "user").length > 1;
+    if (profile.sellers.length > 1 && history && !strict.pinnedSeller) {
+      throw new MarketError("history_needs_pin", "Use X-Starcast-Seller to pin the original seller before sending history.");
+    }
+    signal?.throwIfAborted();
+    const canonical: CanonicalInferRequest = {
+      request_id: requestId(strict), service_id: profile.service_id, ...request.prompt,
+      max_output_tokens: request.maxOutputTokens ?? profile.max_output_tokens,
+    };
+    const tried = new Set<string>();
+    for (;;) {
+      const rows = await this.#strictRows(request, canonical);
+      const eligible = rows.filter((r) => !r.excluded.length && !tried.has(r.candidate.seller_id));
+      const trace = decisionTrace(rows);
+      const mode = request.mode ?? this.#options.mode ?? "cheapest";
+      if (!eligible.length || tried.size >= MAX_SELLERS_PER_REQUEST) {
+        const policy = this.#policy();
+        if (!tried.size && !rows.some((r) => !evaluateForClient(r.candidate, policy, tool.client).excluded.length &&
+            this.breaker.stateOf(r.candidate.seller_id) !== "banned")) {
+          journal.db.transaction(() => journal.db.alert(tool.project, tool.id, "no_coverage", true, Date.now()));
+        }
+        const reasons = Object.keys(trace.exclusions).join(", ") || "seller_unavailable";
+        throw new MarketError("no_eligible_seller", "Review your selection. No approved seller fits (" + reasons + ").", 422);
+      }
+      const candidates = eligible.map((r) => r.candidate);
+      if (mode === "cheapest") {
+        candidates.sort((a, b) => {
+          const left = eligible.find((r) => r.candidate === a)!;
+          const right = eligible.find((r) => r.candidate === b)!;
+          return left.expected < right.expected ? -1 : left.expected > right.expected ? 1 :
+            Number(this.channels.has(b.seller_id)) - Number(this.channels.has(a.seller_id)) ||
+            a.seller_id.localeCompare(b.seller_id);
+        });
+      }
+      const next = mode === "cheapest" ? candidates[0] : rankCandidates(candidates, {
+        mode, expected: { ...ZERO_USAGE, input_tokens: profile.workload.total_input,
+          output_tokens: profile.workload.output }, hasChannel: (id) => this.channels.has(id),
+      })[0];
+      if (!next) throw new MarketError("no_eligible_seller", "The workload no longer fits an approved seller.", 422);
+      tried.add(next.seller_id);
+      const progress: Progress = { sent: false, failures: [], strict: { journal, request: strict, trace } };
+      try {
+        return await this.#tryDelivery(next, request, progress, { signal, isLast: eligible.length === 1 });
+      } catch (err) {
+        const id = progress.strict!.id;
+        if (id) journal.stop(id, signal?.aborted ? "cancelled" : "interrupted");
+        if (signal?.aborted || err instanceof MarketError || err instanceof RouteError) throw err;
+        if (err instanceof ReceiptError) this.breaker.ban(next.seller_id);
+        if (err instanceof InsufficientFundsError || err instanceof SettlementError) {
+          throw new MarketError("funding_unavailable", "Check this buyer's available deposit and module approval.", 402);
+        }
+        if (!progress.sent && eligible.length > 1 &&
+            (err instanceof ChannelBusyError || (err instanceof SellerResponseError && err.code === "overloaded"))) continue;
+        if (progress.sent) {
+          journal.db.audit(tool.project, tool.id, "dispatch_uncertain", id);
+          throw new MarketError("dispatch_uncertain", "Delivery stopped after dispatch. Check Activity before retrying.", 422);
+        }
+        throw new MarketError("route_unavailable", "This route is unavailable. Refresh the profile and check Activity.", 422);
+      }
+    }
   }
 
   /** All of them, unless requests may only go out encrypted. */
@@ -601,6 +809,10 @@ export class V2Router {
    * on to the next seller; after it, the client has part of a reply, so a failure is reported.
    */
   async infer(request: RouteRequest, signal?: AbortSignal): Promise<RoutedReply> {
+    if (this.journal || request.strict) {
+      if (!this.journal) throw new MarketError("no_authority", "The budget authority is unavailable.", 503);
+      return this.#strictInfer(request, signal);
+    }
     const expected: Usage = {
       ...ZERO_USAGE,
       input_tokens: Math.ceil(promptBytes(request.prompt) / BYTES_PER_TOKEN),
@@ -744,15 +956,18 @@ export class V2Router {
     } finally {
       clearTimeout(deadline);
     }
+    const strict = progress.strict;
     return {
       sellerId: candidate.seller_id,
       serviceId: candidate.offering.service_id,
+      ...(strict ? { requestId: strict.id } : {}),
       encrypted,
       usage,
-      events: this.#rest(candidate.seller_id, early, events, signal),
+      events: this.#rest(candidate.seller_id, early, events, signal, strict),
       cancel: async () => {
         // Closing a stream that was aborted throws the reason of the abort once more.
         await events.return(undefined).catch(() => {});
+        if (strict?.id) strict.journal.stop(strict.id, "cancelled");
       },
     };
   }
@@ -762,17 +977,22 @@ export class V2Router {
     early: ReplyEvent[],
     events: AsyncGenerator<ReplyEvent>,
     signal: AbortSignal | undefined,
+    strict?: Progress["strict"],
   ): AsyncGenerator<ReplyEvent> {
     try {
       yield* early;
       yield* events;
+      if (strict?.id) strict.journal.delivered(strict.id);
       this.breaker.recordSuccess(sellerId);
     } catch (err) {
       if (!signal?.aborted) {
         const code = this.#noteFailure(sellerId, err);
-        this.#log(`Seller ${sellerId.slice(0, 12)} failed during its reply (${code}): ${errorText(err)}`);
+        if (!strict) this.#log(`Seller ${sellerId.slice(0, 12)} failed during its reply (${code}): ${errorText(err)}`);
       }
+      if (strict?.id) strict.journal.stop(strict.id, signal?.aborted ? "cancelled" : "interrupted");
       throw err;
+    } finally {
+      if (strict?.id) strict.journal.stop(strict.id, "cancelled");
     }
   }
 
@@ -817,7 +1037,8 @@ export class V2Router {
     let candidate = chosen;
     let hasNewKey = false;
     const { offering } = chosen;
-    const maxOutputTokens = Math.min(
+    const strict = progress.strict;
+    const maxOutputTokens = strict ? (request.maxOutputTokens ?? strict.journal.profile!.max_output_tokens) : Math.min(
       request.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
       offering.max_output_tokens,
     );
@@ -837,7 +1058,7 @@ export class V2Router {
       const connection = this.connect(baseUrl);
       const seller = { sellerId: candidate.seller_id, sellerAddress: manifest.seller_address, baseUrl };
       const canonical: CanonicalInferRequest = {
-        request_id: newRequestId(),
+        request_id: strict ? requestId(strict.request) : newRequestId(),
         service_id: offering.service_id,
         ...request.prompt,
         max_output_tokens: maxOutputTokens,
@@ -845,9 +1066,15 @@ export class V2Router {
       const bodyBytes = Buffer.byteLength(JSON.stringify(canonical));
       // Before a reserve or a top-up is signed: a request that cannot be sent must not lock any.
       if (manifest.encryption_x25519_pk !== undefined) checkEncryptable(bodyBytes, manifest.encryption_x25519_pk);
-      const ceiling = nanodollarsToStroopsCeil(
+      const decision = strict ? evaluate(candidate, strict.journal.profile!, canonical) : null;
+      const ceiling = decision?.maximum ?? nanodollarsToStroopsCeil(
         turnCeilingNanodollars(bodyBytes, maxOutputTokens, offering.pricing_nusd),
       );
+      signal.throwIfAborted();
+      if (strict && decision) {
+        strict.journal.reserve(strict.request, canonical, decision, strict.trace);
+        strict.id = canonical.request_id;
+      }
       const channel = await this.channels.acquire(seller, ceiling, minReserve);
       // What the seller asked for was about the channel it had then.
       if (channel.id !== channelId) requiredReserve = 0n;
@@ -857,6 +1084,7 @@ export class V2Router {
       if (channel.state.use !== "open") {
         // It was closed while this request waited for a place on it.
         channel.leave();
+        if (strict) strict.journal.stop(canonical.request_id, "before_dispatch");
         const closing = new ReplyError("channel_closed", "The channel keeps closing");
         if (step === MAX_PAYMENT_STEPS) throw closing;
         replace(channel, closing);
@@ -865,9 +1093,33 @@ export class V2Router {
       let running = false;
       /** Ours to end, until it is null again. */
       let topUp: SignedTopUpAuth | null = null;
+      let prepared = false;
       try {
+        const locked = channel.state.opened ? channel.reservedStroops : 0n;
         topUp = await this.channels.topUpToFit(channel, ceiling, requiredReserve, signal);
-        const call = channel.prepare(canonical, offering.pricing_nusd, topUp, manifest.encryption_x25519_pk);
+        let encryptionPk = manifest.encryption_x25519_pk;
+        if (strict) {
+          const rows = await this.#strictRows(request, canonical);
+          const current = rows.find((r) => r.candidate.seller_id === seller.sellerId && !r.excluded.length);
+          if (!current || current.maximum !== ceiling) {
+            throw new MarketError("terms_changed", "The seller disappeared or changed terms while waiting. Review the selection.", 422);
+          }
+          encryptionPk = current.candidate.manifest.encryption_x25519_pk;
+          if (!encryptionPk) throw new MarketError("encryption_required", "The approved encryption key is missing.");
+          const total = topUp?.newReservedStroops ?? channel.reservedStroops;
+          const limit = strict.request.lockLimit;
+          if (channel.state.use !== "open" || channel.committedStroops + ceiling > total ||
+              (limit && (total > limit.total || total - locked > limit.increment))) {
+            throw new MarketError("reserve_changed", "Channel capacity changed. Review the updated lock before continuing.", 422);
+          }
+        }
+        signal.throwIfAborted();
+        const call = channel.prepare(canonical, offering.pricing_nusd, topUp, encryptionPk, decision?.maximum);
+        prepared = true;
+        if (strict) {
+          const reserve = topUp?.newReservedStroops ?? channel.reservedStroops;
+          strict.journal.dispatch(strict.request.principal, canonical.request_id, channel.id, reserve - locked, reserve);
+        }
         progress.sent = true;
         const events = await connection.infer({ ...call, signal });
         channel.markOpened();
@@ -875,13 +1127,24 @@ export class V2Router {
         topUp = null;
         running = true;
         return {
-          events: this.#follow(channel, connection, canonical, call, events),
+          events: this.#follow(channel, connection, canonical, call, events, strict),
           encrypted: call.e2ee !== undefined,
         };
       } catch (err) {
+        if (strict) {
+          if (!progress.sent && prepared) channel.forgetTurn(canonical.request_id);
+          if (!(err instanceof SellerResponseError) || !err.authenticated ||
+              !["voucher_required", "top_up_required", "top_up_rejected", "reserve_required", "reserve_rejected",
+                "channel_closed", "price_changed", "overloaded", "invalid_auth", "invalid_request", "unknown_service"].includes(err.code)) {
+            throw err;
+          }
+          strict.journal.stop(canonical.request_id, "refused");
+          progress.sent = false;
+          channel.forgetTurn(canonical.request_id);
+        }
         if (!(err instanceof SellerResponseError)) throw err;
         // After a 5xx or a dropped connection, the turn may have run and may still be billed.
-        if (err.status < 500) channel.forgetTurn(canonical.request_id);
+        if (!strict && err.status < 500) channel.forgetTurn(canonical.request_id);
         if (err.code === "encryption_key_rotated" && err.status === 409 && canEncrypt(candidate)) {
           // A seller that calls the key it has just published old as well is at fault.
           if (hasNewKey) throw err;
@@ -911,7 +1174,7 @@ export class V2Router {
             break;
           case "top_up_rejected":
             if (details.reason === "insufficient_available") {
-              throw new InsufficientFundsError(ceiling, "The deposit does not cover the top-up. Add to it with \"starcast vault deposit\".");
+              throw new InsufficientFundsError(ceiling, "The deposit does not cover the top-up. Ask the wallet operator to check the available balance and existing locks.");
             }
             if (!["channel_expired", "channel_not_active", "channel_not_found"].includes(String(details.reason))) throw err;
             replace(channel, err);
@@ -923,12 +1186,12 @@ export class V2Router {
           case "reserve_rejected":
             channel.retire("retired");
             if (details.reason === "insufficient_available") {
-              throw new InsufficientFundsError(ceiling, "The deposit does not cover the reserve. Add to it with \"starcast vault deposit\".");
+              throw new InsufficientFundsError(ceiling, "The deposit does not cover the reserve. Ask the wallet operator to check the available balance and existing locks.");
             }
             if (details.reason === "module_not_approved" && !(await this.#isApproved())) {
               throw new SettlementError(
                 "module_not_approved",
-                'This wallet has not allowed the channels contract to reserve its deposit. Run "starcast vault approve-module".',
+                "The wallet operator must review and approve the channels contract before it can reserve this deposit.",
               );
             }
             if (details.reason === "below_minimum") {
@@ -984,6 +1247,7 @@ export class V2Router {
     request: CanonicalInferRequest,
     call: InferCall,
     events: AsyncGenerator<StreamEvent>,
+    strict?: Progress["strict"],
   ): AsyncGenerator<ReplyEvent> {
     const requestId = request.request_id;
     const requestHash = hashHex(call.body);
@@ -994,6 +1258,7 @@ export class V2Router {
     const maxBytes = Math.max(MIN_REPLY_BYTES, request.max_output_tokens * MAX_REPLY_BYTES_PER_TOKEN);
     let bytes = 0;
     let done = false;
+    let first = true;
     try {
       for await (const event of events) {
         if (done && event.type !== "receipt" && event.type !== "error") {
@@ -1019,6 +1284,10 @@ export class V2Router {
         switch (event.type) {
           case "delta":
             hasher.add(event);
+            if (strict && first && !isEmpty(event)) {
+              first = false;
+              strict.journal.delta(requestId);
+            }
             yield event;
             break;
           case "usage":
@@ -1029,7 +1298,7 @@ export class V2Router {
             channel.noteResponse(requestId, hasher.digestHex(), delivered);
             break;
           case "error":
-            channel.forgetTurn(requestId);
+            if (!strict) channel.forgetTurn(requestId);
             throw new ReplyError(event.error.code, event.error.message);
           case "receipt": {
             const { receipt } = event;

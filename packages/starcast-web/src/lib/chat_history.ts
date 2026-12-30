@@ -13,6 +13,8 @@ import { type KeyValueStorage, browserStorage } from "./storage.js";
 import { Store } from "./store.js";
 
 export const CHAT_PREFIX = "starcast.v2.chat.";
+export const ACTIVITY_PREFIX = "starcast.v2.activity.";
+const PRIVATE_PREFIXES = [CHAT_PREFIX, ACTIVITY_PREFIX];
 /** `off` if the user wants no history. */
 const HISTORY_ITEM = "starcast.v2.history";
 const SEALED_PREFIX = "enc.chat.v1.";
@@ -88,7 +90,7 @@ export class ChatHistory extends Store<ChatHistoryState> implements KeyValueStor
     if (!this.state.isEnabled) return this.#removeSaved();
     let keys: string[] = [];
     try {
-      keys = this.#storage.keys(CHAT_PREFIX);
+      keys = PRIVATE_PREFIXES.flatMap(prefix => this.#storage.keys(prefix));
     } catch {
       // This browser keeps nothing.
     }
@@ -108,7 +110,7 @@ export class ChatHistory extends Store<ChatHistoryState> implements KeyValueStor
       return undefined;
     }
     // Without a history, a chat that is gone from the storage is still open here.
-    if (!key.startsWith(CHAT_PREFIX) || !this.state.isEnabled) return undefined;
+    if (!PRIVATE_PREFIXES.some(prefix => key.startsWith(prefix)) || !this.state.isEnabled) return undefined;
     return (await this.#load(key)) ? key : undefined;
   }
 
@@ -146,7 +148,9 @@ export class ChatHistory extends Store<ChatHistoryState> implements KeyValueStor
 
   #removeSaved(): void {
     try {
-      for (const key of this.#storage.keys(CHAT_PREFIX)) this.#storage.removeItem(key);
+      for (const prefix of PRIVATE_PREFIXES) {
+        for (const key of this.#storage.keys(prefix)) this.#storage.removeItem(key);
+      }
     } catch {
       // A browser that has no storage has saved nothing either.
     }
@@ -165,6 +169,8 @@ export class ChatHistory extends Store<ChatHistoryState> implements KeyValueStor
       return this.#plain.delete(key);
     }
     const isSealed = stored.startsWith(SEALED_PREFIX);
+    // Legacy plaintext existed only for chats. No unsealed attempt or tool proof is admissible.
+    if (!isSealed && key.startsWith(ACTIVITY_PREFIX)) return false;
     const value = isSealed ? await this.#unseal(key, stored) : stored;
     // What was written here in the meantime is newer.
     if (value === null || this.#unsaved.has(key) || this.#storage.getItem(key) !== stored) return false;

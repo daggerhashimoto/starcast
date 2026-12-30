@@ -16,6 +16,7 @@ import {
   DemoWalletStore,
   WalletError,
   connectFreighter,
+  depositAndAuthorize,
   provisionDemoWallet,
 } from "../src/lib/wallet.js";
 import { WalletController } from "../src/lib/wallet_controller.js";
@@ -206,6 +207,16 @@ describe("the way to a demo wallet that can chat", () => {
     });
     return { steps, result };
   }
+
+  test("an unresolved deposit blocks retry before the faucet or changes to the signing key", async () => {
+    ledger = new StarcastLedger(config, { fetch: net.fetch, transferStorage: storage });
+    const wallet = await store.loadOrCreate();
+    ledger.transfers!.start(wallet.address, { move: "deposit", hash: "c".repeat(64) });
+    const previous = /Check the previous deposit in Wallet/;
+    await assert.rejects(provision(), previous);
+    await assert.rejects(depositAndAuthorize(ledger, wallet, 500n, () => assert.fail("must stop before signing")), previous);
+    assert.deepEqual(net.writes, []);
+  });
 
   test("takes every step once", async () => {
     const { steps, result } = await provision();
@@ -468,7 +479,7 @@ describe("what useWallet shows", () => {
     await wallet.startDemo();
     assert.equal(await wallet.connectFreighter(), false);
     assert.equal(wallet.getSnapshot().mode, "demo");
-    assert.match(wallet.getSnapshot().error!, /not found/);
+    assert.match(wallet.getSnapshot().error!, /Can’t find Freighter/);
   });
 
   test("another account in Freighter ends the connection", async () => {
@@ -485,7 +496,7 @@ describe("what useWallet shows", () => {
     await wallet.connectFreighter();
     change();
     assert.equal(wallet.getSnapshot().mode, "none");
-    assert.match(wallet.getSnapshot().error!, /another account/);
+    assert.match(wallet.getSnapshot().error!, /Freighter account or network changed/);
     assert.equal(stopped, 1);
   });
 });

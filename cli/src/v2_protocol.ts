@@ -136,7 +136,7 @@ const MAX_OFFERINGS = 64;
 
 export const VERIFICATION_TIERS = ["community", "tee_e2ee"] as const;
 export type VerificationTier = (typeof VERIFICATION_TIERS)[number];
-const BUYER_PROTOCOLS = ["openai-chat", "openai-responses", "anthropic-messages"] as const;
+export const BUYER_PROTOCOLS = ["openai-chat", "openai-responses", "anthropic-messages"] as const;
 const SETTLEMENT_CHAINS = ["stellar-mainnet", "stellar-testnet"] as const;
 
 export interface HardwareHint {
@@ -198,7 +198,7 @@ function readServiceId(value: unknown, label: string): string {
   return id;
 }
 
-function readOffering(value: unknown, label: string): OfferingSpec {
+export function readOffering(value: unknown, label: string): OfferingSpec {
   const raw = readRecord(value, label);
   const tier = readOneOf(raw.verification_tier, `${label}.verification_tier`, VERIFICATION_TIERS);
   const attestationUrl = optional(raw.tee_attestation_url, (v) =>
@@ -742,6 +742,8 @@ export class SellerResponseError extends Error {
     message: string,
     readonly retryable: boolean,
     readonly details: JsonRecord,
+    /** Verified encrypted error details bind the refusal code to this exact request. */
+    readonly authenticated = false,
   ) {
     super(message);
     this.name = "SellerResponseError";
@@ -830,6 +832,7 @@ async function toResponseError(response: Response, e2ee?: E2eeCall): Promise<Sel
     typeof message === "string" ? message.slice(0, 500) : fallback,
     retryable === true,
     details,
+    Boolean(e2ee && plain.e2ee !== undefined),
   );
 }
 
@@ -970,6 +973,9 @@ export interface SellerCandidate {
   quality_score: number | null;
   ttft_ms: number | null;
   tokens_per_sec: number | null;
+  /** Unsigned observations can limit access. They never add capabilities to the signed offering. */
+  last_probe_at_unix?: number | null;
+  evidence?: { tools: "passed" | "failed" | "untested" | "unsupported"; busy: boolean };
   /** As the seller signed it, so prices do not depend on the directory. */
   manifest: SignedOfferingManifest;
 }
@@ -987,12 +993,21 @@ export function readCandidate(
     if (!offering || raw.seller_id !== manifest.seller_ed25519_pk) return null;
     const measure = (name: string, max: number) =>
       optional(raw[name], (v) => readFinite(v, name, 0, max)) ?? null;
+    const evidence = optional(raw.evidence, (value) => {
+      const row = readRecord(value, "evidence");
+      return {
+        tools: readOneOf(row.tools, "evidence.tools", ["passed", "failed", "untested", "unsupported"] as const),
+        busy: readBoolean(row.busy, "evidence.busy"),
+      };
+    });
     return {
       seller_id: manifest.seller_ed25519_pk,
       offering,
       quality_score: measure("quality_score", 1),
       ttft_ms: measure("ttft_ms", Number.MAX_SAFE_INTEGER),
       tokens_per_sec: measure("tokens_per_sec", Number.MAX_SAFE_INTEGER),
+      ...(raw.last_probe_at_unix === undefined ? {} : { last_probe_at_unix: measure("last_probe_at_unix", Number.MAX_SAFE_INTEGER) }),
+      ...(evidence ? { evidence } : {}),
       manifest,
     };
   } catch {

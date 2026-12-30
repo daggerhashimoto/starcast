@@ -25,8 +25,13 @@ import {
   parseResponsesRequest,
 } from "./v2_codecs.js";
 import type { FinishReason, SellerCandidate } from "./v2_protocol.js";
+import type { StrictRequest } from "./v2_journal.js";
+import { ENDPOINTS, type ClientName, type Protocol, type Selection, conversationSeller } from "./v2_market.js";
+import { MarketError, sameDigest } from "./v2_market_store.js";
+import { localProof } from "./v2_runtime.js";
 import { ROUTE_MODES, RouteError, type RouteMode, type V2Router, promptBytes } from "./v2_router.js";
-import { MAX_BODY_BYTES, type Usage, ValidationError, readOneOf } from "./v2_wire.js";
+import { MAX_BODY_BYTES, MAX_I128, type Usage, ValidationError, readDecimal, readOneOf } from "./v2_wire.js";
+import { memberAction } from "./v2_workspace_api.js";
 
 export const DEFAULT_V2_PORT = 8377;
 const KEEP_ALIVE_MS = 15_000;
@@ -42,6 +47,8 @@ export interface V2ProxyOptions {
   port?: number;
   /** Clients send it as `Authorization: Bearer` or `x-api-key`. Needed off this machine. */
   apiKey?: string;
+  /** Proof of ownership of the local listener. This does not authorize inference. */
+  probeKey?: string;
   /** Web origins besides the proxy's own that may call it. */
   allowedOrigins?: string[];
   /** `mask` by default. */
@@ -69,6 +76,9 @@ const COUNT_TOKENS_PATH = "/messages/count_tokens";
 export async function startV2Proxy(options: V2ProxyOptions): Promise<RunningV2Proxy> {
   const host = options.host ?? "127.0.0.1";
   const { apiKey } = options;
+  if (options.router.journal && (apiKey || options.secretMode === "off")) {
+    throw new Error("Profile proxies require scoped credentials and secret masking or blocking.");
+  }
   if (!apiKey && !isStrictLoopbackHost(host)) {
     throw new Error(
       `Listening on ${host} lets other machines spend your deposit. Set --api-key (or STARCAST_PROXY_API_KEY), or use --host 127.0.0.1.`,
@@ -143,7 +153,7 @@ class V2Proxy {
       if (!this.#admit(req, res, dialect)) return;
       await this.#dispatch(req, res, path, dialect);
     } catch (err) {
-      sendError(res, dialect, toClientError(err));
+      sendError(res, dialect, this.#router.journal ? scopedError(err) : toClientError(err));
     }
   }
 
@@ -171,7 +181,7 @@ class V2Proxy {
       res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
       res.setHeader(
         "Access-Control-Allow-Headers",
-        "Content-Type, Authorization, X-Api-Key, Anthropic-Version, Anthropic-Beta, X-Starcast-Mode, X-Max-Price-Input, X-Max-Price-Output",
+        "Content-Type, Authorization, X-Api-Key, Anthropic-Version, Anthropic-Beta, X-Starcast-Mode, X-Max-Price-Input, X-Max-Price-Output, X-Starcast-Seller, Idempotency-Key",
       );
     }
     if (!apiKey && !isLoopbackUrl(`http://${req.headers.host}`)) {
@@ -185,7 +195,7 @@ class V2Proxy {
       res.writeHead(204).end();
       return false;
     }
-    if (apiKey) {
+    if (apiKey && !(this.options.probeKey && req.method === "GET" && req.url === "/v1/starcast/ping")) {
       const { authorization, "x-api-key": key } = req.headers;
       const matches =
         bearerMatches(authorization, apiKey) ||
@@ -209,13 +219,31 @@ class V2Proxy {
     path: string,
     dialect: Dialect,
   ): Promise<void> {
+    const challenge = req.headers["x-starcast-challenge"];
+    if (req.method === "GET" && path === "/starcast/ping" && this.options.probeKey &&
+        typeof challenge === "string" && /^[0-9a-f]{32}$/.test(challenge)) {
+      res.writeHead(204, { "X-Starcast-Proof": localProof(this.options.probeKey, "ping", challenge) }).end();
+      return;
+    }
+    const journal = this.#router.journal;
+    if (journal?.db.gateway && path.startsWith("/workspace/")) {
+      const result = await memberAction(req, this.#router, path.slice("/workspace/".length), toolSecret(req));
+      sendJson(res, 200, result, { "Cache-Control": "no-store" });
+      return;
+    }
+    const principal = journal ? journal.workspace.authenticate(toolSecret(req), journal.profile!) : undefined;
     if (req.method === "GET" && path === "/models") {
-      sendJson(res, 200, modelList(await this.#router.offerings()));
+      sendJson(res, 200, modelList(await this.#router.offerings(principal?.tool.client), journal?.profile));
       return;
     }
     if (req.method === "GET" && path === "/health") {
-      sendJson(res, 200, this.#status());
+      sendJson(res, 200, journal ? { ok: true, encryption: "required", credentials: "scoped" } : this.#status());
       return;
+    }
+    if (principal && (req.method !== "POST" ||
+        ("/v1" + path !== ENDPOINTS[principal.tool.profile.protocol] &&
+         !(path === COUNT_TOKENS_PATH && principal.tool.profile.protocol === "anthropic-messages")))) {
+      throw new MarketError("endpoint_denied", "This endpoint is outside your tool profile.");
     }
     const api = Object.hasOwn(PARSERS, path) ? PARSERS[path] : undefined;
     if (req.method !== "POST" || (!api && path !== COUNT_TOKENS_PATH)) {
@@ -223,17 +251,51 @@ class V2Proxy {
     }
     const body = await readBody(req);
     if (!api) {
+      if (principal && (body as { model?: unknown })?.model !== principal.tool.profile.service_id) {
+        throw new MarketError("model_mismatch", "Use the exact profile model.");
+      }
       const { prompt } = parseAnthropicRequest({ ...(body as object), max_tokens: 1 });
       sendJson(res, 200, { input_tokens: Math.ceil(promptBytes(prompt) / BYTES_PER_TOKEN) });
       return;
     }
     const request = api.parse(body);
+    let strict: StrictRequest | undefined;
+    if (journal && principal) {
+      const { tool } = principal;
+      checkSupported(body, request, tool.profile.protocol, tool.client);
+      const idempotency = req.headers["idempotency-key"];
+      // A coding client may drop custom headers. Its credential still selects
+      // the primary seller for every request, including the first turn.
+      const primary = conversationSeller(tool.profile, tool.client);
+      const pin = req.headers["x-starcast-seller"] ?? primary;
+      const test = req.headers["x-starcast-test"];
+      if ((primary && pin !== primary) ||
+          (pin !== undefined && (typeof pin !== "string" || !tool.profile.sellers.some((s) => s.seller_id === pin))) ||
+          (idempotency !== undefined && typeof idempotency !== "string")) {
+        throw new MarketError("invalid_scope", "Check your seller and idempotency headers.");
+      }
+      const fixed = test !== undefined;
+      strict = journal.identity(principal, { path, body, pin, ...routeOptions(req) }, idempotency, fixed);
+      if (fixed) {
+        const fields = typeof test === "string" && /^([0-9]{1,39})\.([0-9]{1,39})\.([0-9a-f]{64})$/.exec(test);
+        if (!this.options.probeKey || !fields || !pin || !idempotency ||
+            !sameDigest(fields[3], localProof(this.options.probeKey, "test",
+              JSON.stringify([tool.id, pin, idempotency, fields[1], fields[2], body])))) {
+          throw new MarketError("invalid_test", "Use the local test command to verify setup.");
+        }
+        strict.lockLimit = {
+          increment: readDecimal(fields[1], "increment", MAX_I128),
+          total: readDecimal(fields[2], "reserve", MAX_I128),
+        };
+      }
+      strict.pinnedSeller = pin;
+    }
     for (const what of new Set(request.dropped)) this.#log(`Left out a ${what}: sellers cannot use it.`);
     const controller = new AbortController();
     res.on("close", () => {
       if (!res.writableFinished) controller.abort(new Error("The client went away"));
     });
-    const reply = this.#reply(req, res, dialect, request, controller.signal);
+    const reply = this.#reply(req, res, dialect, request, controller.signal, strict);
     this.#running.set(controller, reply.catch(() => {}));
     try {
       await reply;
@@ -248,6 +310,7 @@ class V2Proxy {
     dialect: Dialect,
     request: ClientRequest,
     signal: AbortSignal,
+    strict?: StrictRequest,
   ): Promise<void> {
     const { encoder } = request;
     const startedAt = Date.now();
@@ -255,21 +318,30 @@ class V2Proxy {
     const reply = await this.#router.infer(
       {
         model: request.model,
+        ...(strict ? { strict } : {}),
         prompt: masker ? maskPrompt(request.prompt, masker) : this.#guard(request.prompt),
         ...(request.maxOutputTokens === undefined ? {} : { maxOutputTokens: request.maxOutputTokens }),
         ...routeOptions(req),
       },
       signal,
-    );
+    ).catch((err: unknown) => {
+      if (strict) {
+        const { tool } = strict.principal;
+        this.#router.journal!.db.audit(tool.project, tool.id, "denied", undefined, scopedError(err).code);
+      }
+      throw err;
+    });
     const blocks = new ReplyBlocks(masker, (tool, secret) =>
       this.#log(
-        `WARNING: the model put a secret (${secret.kind}, ${secret.placeholder}) into a call of the tool "${tool}". Your client gets the real value; check the call before it runs.`,
+        strict ? "A masked secret was restored to a tool call. Check it before running the tool." :
+          `WARNING: the model put a secret (${secret.kind}, ${secret.placeholder}) into a call of the tool "${tool}". Your client gets the real value; check the call before it runs.`,
       ),
     );
     const headers = {
       "X-Starcast-Seller": reply.sellerId,
       "X-Starcast-Model": encodeURI(reply.serviceId),
       "X-Starcast-E2EE": reply.encrypted ? "1" : "0",
+      ...(reply.requestId ? { "X-Starcast-Request": reply.requestId } : {}),
     };
     // Headers go out with the first token, so an earlier failure still has its own status.
     let stream: ClientStream | null = null;
@@ -303,7 +375,7 @@ class V2Proxy {
       );
     } catch (err) {
       if (!stream) throw err;
-      await stream.write(encoder.fail(toClientError(err)));
+      await stream.write(encoder.fail(strict ? scopedError(err) : toClientError(err)));
       stream.end();
     } finally {
       stream?.stopKeepAlive();
@@ -400,6 +472,74 @@ async function readBody(req: IncomingMessage): Promise<unknown> {
   }
 }
 
+function toolSecret(req: IncomingMessage): string {
+  const { authorization, "x-api-key": key } = req.headers;
+  if (authorization && key) return "";
+  return typeof key === "string" ? key : /^Bearer ([^ ]+)$/i.exec(authorization ?? "")?.[1] ?? "";
+}
+
+const SUPPORTED: Record<Protocol, string[]> = {
+  "openai-chat": ["messages", "n", "stream_options", "reasoning_effort", "max_tokens", "max_completion_tokens",
+    "parallel_tool_calls", "response_format", "seed", "stop", "store"],
+  "openai-responses": ["input", "instructions", "text", "reasoning", "parallel_tool_calls", "max_output_tokens",
+    "store", "previous_response_id", "conversation", "background", "include"],
+  "anthropic-messages": ["system", "messages", "max_tokens", "thinking", "output_config", "stop_sequences"],
+};
+
+/** Legacy adapters may approximate optional vendor features. A scoped policy cannot silently
+ * substitute a reasoning level for a numeric token budget or pretend to provide extra output. */
+function unsupportedOptions(body: Record<string, unknown>, parsed: ClientRequest): boolean {
+  const extra = (value: unknown, names: string[]) => value != null && (typeof value !== "object" ||
+    Array.isArray(value) || Object.keys(value).some((key) => !names.includes(key)));
+  const stream = body.stream_options as { include_usage?: unknown } | undefined;
+  const thinking = body.thinking as { type?: string } | undefined;
+  const reasoning = body.reasoning as { summary?: unknown; effort?: unknown } | undefined;
+  const output = body.output_config as { effort?: unknown } | undefined;
+  const effort = body.reasoning_effort ?? reasoning?.effort ?? output?.effort;
+  return (body.stream !== undefined && typeof body.stream !== "boolean") ||
+    extra(stream, ["include_usage"]) || (stream?.include_usage != null && typeof stream.include_usage !== "boolean") ||
+    (body.store != null && body.store !== false) || (body.background != null && body.background !== false) ||
+    body.previous_response_id != null || body.conversation != null ||
+    (body.include != null && (!Array.isArray(body.include) || body.include.some((item) => item !== "reasoning.encrypted_content"))) ||
+    extra(body.text, ["format"]) || extra(output, ["format", "effort"]) ||
+    extra(reasoning, ["effort", "summary"]) || reasoning?.summary != null ||
+    (effort != null && !["low", "medium", "high", "max"].includes(String(effort))) ||
+    extra(thinking, ["type"]) || (thinking != null && (!["enabled", "disabled", "adaptive"].includes(thinking.type ?? "") ||
+      (thinking.type === "disabled" ? Boolean(parsed.prompt.reasoning_effort) : effort == null)));
+}
+
+function checkSupported(value: unknown, parsed: ClientRequest, protocol: Protocol, client: ClientName): void {
+  const body = value as Record<string, unknown>;
+  const accepted = new Set(["model", "temperature", "top_p", "tools", "tool_choice", "stream", "metadata",
+    ...SUPPORTED[protocol]]);
+  // Codex includes local session and installation IDs. Only accept opaque labels on
+  // this profile. The canonical seller prompt never contains them or a cache key.
+  if (client === "codex" && protocol === "openai-responses") {
+    const meta = body.client_metadata;
+    if (meta && typeof meta === "object" && !Array.isArray(meta) && Object.keys(meta).length <= 32 &&
+        Object.values(meta).every(v => typeof v === "string" && v.length <= 8192)) accepted.add("client_metadata");
+    if (typeof body.prompt_cache_key === "string" && body.prompt_cache_key.length <= 256) accepted.add("prompt_cache_key");
+  }
+  if (parsed.dropped.length || Object.keys(body).some((field) => !accepted.has(field)) ||
+      unsupportedOptions(body, parsed) ||
+      (body.max_tokens != null && body.max_completion_tokens != null) ||
+      ((body.tool_choice != null || body.parallel_tool_calls != null) && !parsed.prompt.tools?.length) ||
+      (body.tool_choice as { type?: string })?.type === "allowed_tools") {
+    throw new MarketError("unsupported_feature", "The strict profile cannot represent every requested feature. Review client settings.", 400);
+  }
+}
+
+function scopedError(err: unknown): ClientError {
+  if (err instanceof MarketError || err instanceof RouteError) {
+    return { status: err.status, code: err.code, message: err.message };
+  }
+  if (err instanceof ValidationError || err instanceof SecretMaskingError || err instanceof PayloadTooLargeError) {
+    return { status: err instanceof PayloadTooLargeError ? 413 : 400, code: "invalid_request",
+      message: "Check the model, request format, token limits and local secret policy." };
+  }
+  return { status: 422, code: "delivery_interrupted", message: "Check Activity before retrying. The charge may still arrive." };
+}
+
 /** All text of a prompt. Unlike JSON, it shows a secret that spans lines as it was written. */
 function promptText(prompt: Prompt): string {
   const texts: string[] = [];
@@ -436,11 +576,15 @@ function routeOptions(req: IncomingMessage): {
 
 /** USD per million tokens, as prices are usually quoted, to nanodollars per token. */
 export function parsePrice(text: string, label: string): number {
-  const usdPerMillion = text.trim() === "" ? NaN : Number(text);
-  if (!Number.isFinite(usdPerMillion) || usdPerMillion < 0) {
-    throw new ValidationError(`${label} must be a price in USD per million tokens, such as 2.5`);
+  // The thousandths place is one nanodollar per token. Never round a spending ceiling up.
+  const raw = text.trim();
+  const parts = /^(\d{1,13})?(?:\.(\d{1,3})0*)?$/.exec(raw);
+  if (!raw || !parts) {
+    throw new ValidationError(`${label} must be whole nanodollars per token expressed in USD per million, such as 2.5`);
   }
-  return usdPerMillion * 1_000;
+  const rate = Number((parts[1] ?? "0") + (parts[2] ?? "").padEnd(3, "0"));
+  if (!Number.isSafeInteger(rate)) throw new ValidationError(`${label} is too large.`);
+  return rate;
 }
 
 // ---------------------------------------------------------------------------
@@ -448,10 +592,10 @@ export function parsePrice(text: string, label: string): number {
 // ---------------------------------------------------------------------------
 
 /** One entry for each model and alias, in a form that OpenAI and Anthropic clients both read. */
-function modelList(candidates: SellerCandidate[]) {
+function modelList(candidates: SellerCandidate[], profile?: Selection | null) {
   const models = new Map<string, { offers: SellerCandidate[] }>();
   for (const candidate of candidates) {
-    for (const id of new Set([candidate.offering.service_id, ...candidate.offering.aliases])) {
+    for (const id of new Set([candidate.offering.service_id, ...(profile ? [] : candidate.offering.aliases)])) {
       const model = models.get(id) ?? { offers: [] };
       model.offers.push(candidate);
       models.set(id, model);
@@ -480,8 +624,11 @@ function modelList(candidates: SellerCandidate[]) {
         starcast: {
           sellers: offers.length,
           context_length: most("context_length"),
-          max_output_tokens: most("max_output_tokens"),
-          cheapest_pricing_nusd: cheapest.offering.pricing_nusd,
+          max_output_tokens: profile?.max_output_tokens ?? most("max_output_tokens"),
+          ...(profile ? {
+            protocol: profile.protocol, max_turn_stroops: profile.max_turn_stroops,
+            pricing_by_seller: offers.map((offer) => ({ seller_id: offer.seller_id, pricing_nusd: offer.offering.pricing_nusd })),
+          } : { cheapest_pricing_nusd: cheapest.offering.pricing_nusd }),
         },
       };
     });

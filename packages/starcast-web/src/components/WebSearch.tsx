@@ -4,15 +4,13 @@ import { SEARCH_PAUSED } from "./Attachments.js";
 import { plural } from "./format.js";
 import { Icon } from "./StarcastIcon.js";
 
-function explain(choice: SearchChoice, chat: V2ChatHook, provider: string) {
+function explain(choice: SearchChoice, provider: string) {
   switch (choice) {
     case "on": return `Web search is on. The model decides when to use it, and its queries go to ${provider}.`;
     case "off": return `Let the model search the web. Its queries go to ${provider}.`;
     case "paused": return SEARCH_PAUSED;
     case "unavailable": return "This model can’t search the web";
-    case "seller": return chat.e2eeActive ?
-      "Web search isn’t available on end-to-end encrypted GPUs: a server would have to read your messages. Free relay models can search." :
-      "Only free relay models can search the web";
+    case "seller": return "Web search is available on some free models.";
   }
 }
 
@@ -23,7 +21,7 @@ export function SearchToggle({ chat, relay }: { chat: V2ChatHook; relay: FreeRel
   const isOn = search === "on" || search === "paused";
   return (
     <button type="button" className="tool-toggle" aria-label="Search" aria-pressed={isOn} data-paused={search === "paused" || undefined}
-      title={explain(search, chat, relay.search.provider)} disabled={search === "seller" || search === "unavailable"}
+      title={explain(search, relay.search.provider)} disabled={search === "seller" || search === "unavailable"}
       onClick={() => chat.setSearch(!isOn)}>
       <Icon name="globe" size={15} /><span className="tool-label">Search</span>
     </button>

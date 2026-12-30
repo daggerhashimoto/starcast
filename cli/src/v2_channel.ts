@@ -166,6 +166,7 @@ interface TurnState {
   service_id: string;
   max_output_tokens: number;
   pricing: PricingNusd;
+  maximum_stroops?: string;
   sent_at_ms: number;
   /** Both once the reply was read to its end. Before that, a seller may have sent more. */
   response_hash?: string;
@@ -287,6 +288,7 @@ export class BuyerChannel {
     readonly state: ChannelState,
     private readonly settlement: SettlementAdapter,
     private readonly persist: () => void,
+    private readonly onChecked?: (receipt: SignedReceipt) => void,
   ) {}
 
   get id(): string {
@@ -375,6 +377,7 @@ export class BuyerChannel {
     pricing: PricingNusd,
     topUp: SignedTopUpAuth | null,
     sellerEncryptionX25519PkHex?: string,
+    maximumStroops?: bigint,
   ): InferCall {
     const plaintextBody = JSON.stringify(request);
     const bodyBytes = Buffer.byteLength(plaintextBody, "utf8");
@@ -392,7 +395,7 @@ export class BuyerChannel {
     const requestHash = hashHex(body);
     this.#running.set(
       request.request_id,
-      nanodollarsToStroopsCeil(turnCeilingNanodollars(bodyBytes, request.max_output_tokens, pricing)),
+      maximumStroops ?? nanodollarsToStroopsCeil(turnCeilingNanodollars(bodyBytes, request.max_output_tokens, pricing)),
     );
     this.state.turns.push({
       request_id: request.request_id,
@@ -401,6 +404,7 @@ export class BuyerChannel {
       service_id: request.service_id,
       max_output_tokens: request.max_output_tokens,
       pricing,
+      ...(maximumStroops === undefined ? {} : { maximum_stroops: maximumStroops.toString() }),
       sent_at_ms: Date.now(),
     });
     this.state.turns.splice(0, this.state.turns.length - MAX_SAVED_TURNS);
@@ -537,8 +541,13 @@ export class BuyerChannel {
    */
   acceptReceipt(receipt: SignedReceipt): string[] {
     const seq = BigInt(receipt.seq);
-    if (seq <= BigInt(this.state.seq) || this.#waiting.has(seq)) return [];
     const turn = this.state.turns.find((t) => t.request_id === receipt.request_id);
+    if (seq <= BigInt(this.state.seq) || this.#waiting.has(seq)) {
+      if (turn?.maximum_stroops !== undefined && this.#waiting.get(seq)?.sig !== receipt.sig) {
+        throw new ReceiptError("A new request reused a receipt sequence number");
+      }
+      return [];
+    }
     if (!turn) throw new ReceiptError("The receipt is for a request that was never sent");
     // A turn stays open until its receipt is signed for, so this one could be billed twice.
     if ([...this.#waiting.values()].some((r) => r.request_id === receipt.request_id)) {
@@ -550,7 +559,8 @@ export class BuyerChannel {
     for (;;) {
       const next = this.#waiting.get(BigInt(this.state.seq) + 1n);
       if (!next) return suspicions;
-      this.#sign(next);
+      try { this.#sign(next); }
+      catch (error) { this.#waiting.delete(BigInt(next.seq)); throw error; }
       this.#waiting.delete(BigInt(next.seq));
     }
   }
@@ -602,6 +612,9 @@ export class BuyerChannel {
           ? "The receipt uses other prices than the seller's manifest"
           : BigInt(receipt.turn_nusd) !== turnNanodollars(usage, turn.pricing)
             ? "The receipt's cost does not match its token counts"
+            : turn.maximum_stroops !== undefined &&
+              nanodollarsToStroopsCeil(BigInt(receipt.turn_nusd)) > BigInt(turn.maximum_stroops)
+              ? "The receipt exceeds the buyer's permitted maximum"
             : totalOutputTokens(usage) > turn.max_output_tokens
               ? "The receipt bills more output than was asked for"
               : totalInputTokens(usage) > maxBillableInputTokens(turn.body_bytes)
@@ -629,6 +642,9 @@ export class BuyerChannel {
       usageHashHex: canonicalHashHex(receipt.usage),
       receiptHashHex: receiptHashHex(receipt),
     });
+    // Never publish or persist a newer voucher ahead of its durable checked charge. If this
+    // process stops here the unpaid bill can be checked again against the same request.
+    this.onChecked?.(receipt);
     this.state.cumulative_nusd = cumulativeNusd.toString();
     this.state.seq = receipt.seq;
     this.state.voucher = spendingAuthToJson(this.settlement.domain, voucher);
@@ -723,6 +739,9 @@ export interface BuyerChannelsOptions {
   findEncryptionKey?: (seller: Pick<SellerRef, "sellerId" | "baseUrl">) => Promise<string | undefined>;
   /** How long the ledger may take to show a close that a seller has acknowledged. */
   closeConfirmMs?: number;
+  onChecked?: (receipt: SignedReceipt) => void;
+  /** Profile users review each incremental lock. Never grow one in the background. */
+  proactiveTopUp?: boolean;
   log?: (line: string) => void;
 }
 
@@ -765,6 +784,8 @@ export class BuyerChannels {
   readonly #findEncryptionKey: NonNullable<BuyerChannelsOptions["findEncryptionKey"]>;
   readonly #closeConfirmMs: number;
   readonly #log: (line: string) => void;
+  readonly #onChecked?: (receipt: SignedReceipt) => void;
+  readonly #proactive: boolean;
   readonly #channels: BuyerChannel[] = [];
   readonly #closing = new Map<BuyerChannel, Promise<CloseResult>>();
   readonly #opening = new Map<string, Promise<BuyerChannel>>();
@@ -781,6 +802,8 @@ export class BuyerChannels {
     this.#findEncryptionKey = options.findEncryptionKey ?? (async () => undefined);
     this.#closeConfirmMs = options.closeConfirmMs ?? CLOSE_CONFIRM_MS;
     this.#log = options.log ?? (() => {});
+    this.#onChecked = options.onChecked;
+    this.#proactive = options.proactiveTopUp ?? true;
     if (this.#reserveStroops <= 0n || this.#maxReserveStroops < this.#reserveStroops) {
       throw new Error("The reserve must be above zero and not above the most allowed per seller");
     }
@@ -949,13 +972,13 @@ export class BuyerChannels {
   ): InsufficientFundsError {
     const held =
       heldStroops > 0n
-        ? ` Earlier channels to this seller still hold ${formatUsdc(heldStroops)} of that; "starcast vault close" settles them.`
+        ? ` Earlier channels to this seller still hold ${formatUsdc(heldStroops)} of that. Review open channels with the wallet operator.`
         : "";
     return new InsufficientFundsError(
       needed,
       fundedStroops >= needed
         ? `${what}, above the ${formatUsdc(this.#maxReserveStroops)} allowed for one seller.${held} Ask for fewer output tokens or raise --max-reserve-usdc.`
-        : `${what}, but the deposit covers only ${formatUsdc(fundedStroops)}. Add to it with "starcast vault deposit".`,
+        : `${what}, but the deposit covers only ${formatUsdc(fundedStroops)}. Ask the wallet operator to check balances before adding funds.`,
     );
   }
 
@@ -1034,7 +1057,7 @@ export class BuyerChannels {
    * if one is on its way. The caller sends the one it gets, and then calls `endTopUp`.
    */
   async #proactiveTopUp(channel: BuyerChannel): Promise<SignedTopUpAuth | null> {
-    if (channel.state.use !== "open" || channel.toppingUp) return null;
+    if (!this.#proactive || channel.state.use !== "open" || channel.toppingUp) return null;
     const committed = channel.committedStroops;
     if (committed * 10_000n < channel.reservedStroops * TOP_UP_THRESHOLD_BPS) return null;
     return this.#oneByOne(channel.state.seller_id, async () => {
@@ -1212,7 +1235,7 @@ export class BuyerChannels {
   }
 
   #track(state: ChannelState): BuyerChannel {
-    const channel = new BuyerChannel(state, this.#settlement, () => this.#save());
+    const channel = new BuyerChannel(state, this.#settlement, () => this.#save(), this.#onChecked);
     this.#channels.push(channel);
     return channel;
   }
@@ -1231,7 +1254,7 @@ export class BuyerChannels {
     if (!account) {
       throw new SettlementError(
         "buyer_not_found",
-        `${this.#settlement.address} has no deposit yet. Make one with "starcast vault deposit <usdc>".`,
+        "This buyer has no deposit yet. Ask the wallet operator to review the account and deposit USDC.",
       );
     }
     return account;

@@ -3,6 +3,7 @@ import "./theme.js";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { ErrorBoundary } from "../components/ErrorBoundary.js";
+import { TransferReviewDialog } from "../components/TransferReviewDialog.js";
 import { App } from "./App.js";
 import { host, isMac } from "./host.js";
 import { services } from "./services.js";
@@ -17,7 +18,7 @@ function Broken() {
       <header className="bar" data-tauri-drag-region />
       <div className="in-start" role="alert">
         <h1>Something went wrong</h1>
-        <p>Your chats and your balance are safe. Open payments settle by themselves.</p>
+        <p>Reopen Starcast to try again. Check Activity for any pending payments before retrying a request.</p>
         <button type="button" className="btn main-btn big" onClick={() => location.reload()}>Try Again</button>
       </div>
     </main>
@@ -49,6 +50,7 @@ root.render(
   <StrictMode>
     <ErrorBoundary fallback={<Broken />}>
       <App />
+      <TransferReviewDialog />
     </ErrorBoundary>
   </StrictMode>,
 );

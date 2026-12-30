@@ -25,7 +25,7 @@ export function SearchField({ label, placeholder, value, onChange, className = "
   );
 }
 
-export function CopyButton({ value, label, text = false }: { value: string; label: string; text?: boolean }) {
+export function CopyButton({ value, label, text = false }: { value: string; label: string; text?: boolean | string }) {
   const [state, setState] = useState<"Copy" | "Copied" | "Copy failed">("Copy");
   useEffect(() => { setState("Copy"); }, [value]);
   useEffect(() => {
@@ -46,7 +46,9 @@ export function CopyButton({ value, label, text = false }: { value: string; labe
       <button type="button" className={`copy-btn ${state === "Copied" ? "positive" : ""}`} onClick={copy}
         aria-label={`Copy ${label}`} title={state === "Copied" ? state : `Copy ${label}`}>
         <Icon name={state === "Copied" ? "check" : "copy"} size={14} />
-        <span aria-live="polite" className={text ? "" : "sr-only"} data-state={state}>{state}</span>
+        <span aria-live="polite" className={text ? "" : "sr-only"} data-state={state}>
+          {state === "Copy" && typeof text === "string" ? text : state}
+        </span>
       </button>
       {state === "Copy failed" && createPortal(
         <ManualCopy label={label} value={value} onClose={() => setState("Copy")} />, document.body,
@@ -90,22 +92,26 @@ export function CopyValue({ value, label, full = false }: { value: string; label
 
 export function Encryption({ active }: { active: boolean }) {
   return active ? (
-    <span className="badge secure" title="End-to-end encrypted"><Icon name="guard" size={12} />E2EE</span>
-  ) : (
-    <span className="badge warning"><Icon name="exposed" size={12} />Plaintext</span>
+    <span className="badge secure"><Icon name="guard" size={12} />Encrypted</span>
+  ) : null;
+}
+
+export function DrawerDetails({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <details className="drawer-details">
+      <summary>{title}<Icon name="down" size={15} /></summary>
+      <div>{children}</div>
+    </details>
   );
 }
 
-/** The same on a reply that has arrived: a lock is enough where all is well, and what is not gets its words. */
 export function Seal({ encrypted }: { encrypted: boolean }) {
-  return encrypted ? <span className="seal" title="End-to-end encrypted"><Icon name="guard" size={13} label="End-to-end encrypted" /></span> :
-    <Encryption active={false} />;
+  return encrypted ? <span className="seal" title="Encrypted"><Icon name="guard" size={13} label="Encrypted" /></span> : null;
 }
 
-/** Never a lock: the relay reads what it is sent. */
 export function RelayBadge() {
   return (
-    <span className="badge relay" title="Not end-to-end encrypted: Starcast’s relay can read these messages">
+    <span className="badge relay">
       <Icon name="relay" size={12} />{RELAY_LABEL}
     </span>
   );

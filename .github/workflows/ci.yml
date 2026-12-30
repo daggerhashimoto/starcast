@@ -56,6 +56,8 @@ jobs:
         run: make check-web
       - name: CLI
         run: make check-cli
+      - name: Market, operations and recovery
+        run: make check-market
 
   python:
     runs-on: ubuntu-latest

@@ -7,6 +7,9 @@
 # Node / CLI (each package ignores its own build)
 node_modules/
 cli/dist/
+cli/.starcast-pack-*/
+cli/.verify-install-*/
+cli/.verify-sdk-*/
 
 # Python / ML
 ml/.venv/

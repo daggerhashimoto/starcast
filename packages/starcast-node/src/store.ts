@@ -1,9 +1,9 @@
 /** Keeps channels across restarts: a lost voucher is lost money. */
 
-import { randomBytes } from "node:crypto";
-import { chmod, mkdir, open, readFile, readdir, rename, rm } from "node:fs/promises";
+import { chmod, mkdir, readFile, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { SignedReceipt, SignedReserveAuth, SignedSpendingAuth } from "@starcast/protocol";
+import { type Writer, writePrivate } from "./local_state.js";
 
 export interface UnpaidReceipt {
   receipt: SignedReceipt;
@@ -31,6 +31,15 @@ export interface ChannelState {
   lastUsedAt: number;
   /** Takes no more requests and waits to be settled. */
   closing: boolean;
+  /** Stable attribution for vouchers that have already replaced the unpaid receipts. */
+  issued?: (Pick<SignedReceipt, "seq" | "service_id" | "turn_nusd" | "request_id" | "finish_reason" | "issued_at_unix"> &
+    Partial<Pick<SignedReceipt, "pricing_nusd">>)[];
+  unbilled?: { request_id: string; service_id: string; outcome: "cancelled" | "failed"; at: number }[];
+  lastLedger?: number;
+  closeRequestedLedger?: number | null;
+  settlementAttempts?: number;
+  lastSettlementFailure?: string;
+  final?: { status: "settled" | "refunded" | "cancelled"; at: number; tx_hash: string | null; gross_stroops: string };
 }
 
 export interface ChannelStore {
@@ -39,6 +48,9 @@ export interface ChannelStore {
   delete(channelIdHex: string): Promise<void>;
   /** Puts away a channel whose voucher was never paid. `load` no longer returns it. */
   archiveRefunded(state: ChannelState): Promise<void>;
+  /** Production stores retain one terminal record per channel, never a sum of cumulative vouchers. */
+  archiveClosed?(state: ChannelState): Promise<void>;
+  history?(): Promise<ChannelState[]>;
 
   /**
    * Reserves that may be on their way to the ledger. Each is written before its transaction is sent,
@@ -53,6 +65,7 @@ export interface ChannelStore {
 export class MemoryChannelStore implements ChannelStore {
   readonly #channels = new Map<string, string>();
   readonly #openings = new Map<string, string>();
+  readonly #history = new Map<string, string>();
 
   async load(): Promise<ChannelState[]> {
     return [...this.#channels.values()].map(parseState);
@@ -67,7 +80,17 @@ export class MemoryChannelStore implements ChannelStore {
   }
 
   async archiveRefunded(state: ChannelState): Promise<void> {
+    this.#history.set(state.channelIdHex, formatState(state));
     this.#channels.delete(state.channelIdHex);
+  }
+
+  async archiveClosed(state: ChannelState): Promise<void> {
+    this.#history.set(state.channelIdHex, formatState(state));
+    this.#channels.delete(state.channelIdHex);
+  }
+
+  async history(): Promise<ChannelState[]> {
+    return [...this.#history.values()].map(parseState);
   }
 
   async loadOpenings(): Promise<SignedReserveAuth[]> {
@@ -88,11 +111,20 @@ export class FileChannelStore implements ChannelStore {
   /** The last write of each channel, so that writes land in order. */
   readonly #writes = new Map<string, Promise<void>>();
 
-  constructor(private readonly directory: string) {}
+  constructor(readonly directory: string, private readonly retainEarnings = false) {}
 
   async load(): Promise<ChannelState[]> {
     return (await this.#read(/^[0-9a-f]{64}\.json$/)).map(parseState);
   }
+
+  async history(): Promise<ChannelState[]> {
+    const closed = (await this.#read(/^[0-9a-f]{64}\.closed\.json$/)).map(parseState);
+    const refunded = (await this.#read(/^[0-9a-f]{64}\.refunded\.json$/)).map(parseState);
+    for (const state of refunded) state.final ??= { status: "refunded", at: 0, tx_hash: null, gross_stroops: "0" };
+    return [...closed, ...refunded];
+  }
+
+  owner?: Writer;
 
   async loadOpenings(): Promise<SignedReserveAuth[]> {
     return (await this.#read(/^[0-9a-f]{64}\.opening\.json$/)).map(parseOpening);
@@ -107,7 +139,7 @@ export class FileChannelStore implements ChannelStore {
 
   saveOpening(reserve: SignedReserveAuth): Promise<void> {
     const text = formatOpening(reserve);
-    return this.#inOrder(reserve.channelIdHex, () => this.#write(this.#openingPath(reserve.channelIdHex), text));
+    return this.#inOrder(reserve.channelIdHex, () => writePrivate(this.#openingPath(reserve.channelIdHex), text));
   }
 
   deleteOpening(channelIdHex: string): Promise<void> {
@@ -116,7 +148,7 @@ export class FileChannelStore implements ChannelStore {
 
   save(state: ChannelState): Promise<void> {
     const text = formatState(state);
-    return this.#inOrder(state.channelIdHex, () => this.#write(this.#path(state.channelIdHex), text));
+    return this.#inOrder(state.channelIdHex, () => writePrivate(this.#path(state.channelIdHex), text));
   }
 
   delete(channelIdHex: string): Promise<void> {
@@ -125,10 +157,18 @@ export class FileChannelStore implements ChannelStore {
 
   /** Keeps the voucher as `<id>.refunded.json`, a name that no open channel has. */
   archiveRefunded(state: ChannelState): Promise<void> {
+    return this.#archive(state, "refunded");
+  }
+
+  archiveClosed(state: ChannelState): Promise<void> {
+    return this.retainEarnings ? this.#archive(state, "closed") : this.delete(state.channelIdHex);
+  }
+
+  #archive(state: ChannelState, kind: "closed" | "refunded"): Promise<void> {
     const text = formatState(state);
     const path = this.#path(state.channelIdHex);
     return this.#inOrder(state.channelIdHex, async () => {
-      await this.#write(path.replace(/\.json$/, ".refunded.json"), text);
+      await writePrivate(path.replace(/\.json$/, `.${kind}.json`), text);
       await rm(path, { force: true });
     });
   }
@@ -144,7 +184,10 @@ export class FileChannelStore implements ChannelStore {
 
   #inOrder(channelIdHex: string, write: () => Promise<void>): Promise<void> {
     const previous = this.#writes.get(channelIdHex) ?? Promise.resolve();
-    const next = previous.catch(() => {}).then(write);
+    const next = previous.catch(() => {}).then(async () => {
+      await this.owner?.check();
+      await write();
+    });
     this.#writes.set(channelIdHex, next);
     const forget = () => {
       if (this.#writes.get(channelIdHex) === next) this.#writes.delete(channelIdHex);
@@ -153,17 +196,6 @@ export class FileChannelStore implements ChannelStore {
     return next;
   }
 
-  async #write(path: string, text: string): Promise<void> {
-    const temporary = `${path}.${randomBytes(6).toString("hex")}.tmp`;
-    const file = await open(temporary, "wx", 0o600);
-    try {
-      await file.writeFile(text);
-      await file.sync();
-    } finally {
-      await file.close();
-    }
-    await rename(temporary, path);
-  }
 }
 
 function formatOpening(reserve: SignedReserveAuth): string {

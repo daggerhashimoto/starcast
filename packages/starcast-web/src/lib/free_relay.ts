@@ -53,6 +53,8 @@ export interface RelayModel {
 
 export interface RelayInfo {
   models: RelayModel[];
+  /** The relay may still list models after today's shared limit is reached. */
+  globalCapReached: boolean;
   /** Null if the relay does not search. */
   search: WebSearchInfo | null;
 }
@@ -130,17 +132,17 @@ function explain(code: string, name: string): { message: string; retryable: bool
   switch (code) {
     case "free_guest_quota_exceeded":
     case "free_wallet_quota_exceeded":
-      return { message: `Today’s free replies from ${name} are used up. They start again at midnight UTC, and other models count on their own.`, retryable: false };
+      return { message: `You’ve used up today’s free replies for ${name}. Try another model or wait until midnight UTC.`, retryable: false };
     case "free_global_cap_reached":
-      return { message: "The relay has given away all it can today. It starts again at midnight UTC.", retryable: false };
+      return { message: "All free replies are used up for today. More are available at midnight UTC.", retryable: false };
     case "free_concurrent_limit":
-      return { message: "Another free reply is still on its way to you. Try again when it has ended.", retryable: true };
+      return { message: "Wait for your current free reply to finish, then try again.", retryable: true };
     case "rate_limited":
-      return { message: "The relay gets too many requests from here. Try again in a minute.", retryable: true };
+      return { message: "Too many free requests from this network. Try again in a minute.", retryable: true };
     case "context_length_exceeded":
-      return { message: `This chat is longer than ${name} can read.`, retryable: false };
+      return { message: `This chat is too long for ${name}. Start a new chat or shorten your message.`, retryable: false };
     case "unknown_model":
-      return { message: `The relay does not offer ${name} any more. Choose another model.`, retryable: false };
+      return { message: `${name} is no longer available for free. Choose another model.`, retryable: false };
     case "upstream_throttled":
       return { message: `${name} is busy right now. Try again in a moment, or choose another model.`, retryable: true };
     case "upstream_unavailable":
@@ -154,7 +156,7 @@ function toReplyError(body: unknown, name: string, status?: number): ReplyError 
   const code = [raw.error_code, raw.error].find((value) => typeof value === "string" && /^[a-z_]{1,64}$/.test(value)) as string | undefined;
   const known = explain(code ?? "", name);
   if (known) return new ReplyError(code!, known.message, known.retryable);
-  const fallback = status ? `The relay answered with HTTP ${status}` : "The relay could not finish this reply";
+  const fallback = status ? `Free chat is unavailable (HTTP ${status}).` : "Couldn’t finish this free reply.";
   return new ReplyError(code ?? "relay_refused", plainLine(raw.detail, 200) || fallback, status === undefined || status >= 500);
 }
 
@@ -169,7 +171,8 @@ export function readRelayInfo(value: unknown): RelayInfo {
   const raw = readRecord(value, "relay info");
   const free = isRecord(raw.free_tier) ? raw.free_tier : {};
   const search = parseWebSearchInfo(raw.web_search);
-  if (raw.ready === false || free.enabled !== true || !Array.isArray(raw.models)) return { models: [], search };
+  const globalCapReached = free.global_cap_reached === true;
+  if (raw.ready === false || free.enabled !== true || !Array.isArray(raw.models)) return { models: [], search, globalCapReached };
   const seen = new Set<string>();
   const models = raw.models.slice(0, MAX_MODELS).flatMap((entry: unknown): RelayModel[] => {
     try {
@@ -196,7 +199,7 @@ export function readRelayInfo(value: unknown): RelayInfo {
       return [];
     }
   });
-  return { models, search };
+  return { models, search, globalCapReached };
 }
 
 /** Null if the relay does not say, or not in a form that makes sense. */
@@ -263,7 +266,7 @@ export class FreeRelay {
           }
           tokens += 1;
           said += text;
-          if (said.length > MAX_REPLY_CHARS) throw new ReplyError("reply_too_long", "The relay sent more than a reply can hold");
+          if (said.length > MAX_REPLY_CHARS) throw new ReplyError("reply_too_long", "The free reply exceeded the size limit.");
           yield { type: "delta", text, isThought: frame.in_think === true, tokens };
         } else {
           const responseHash = readHex(frame.response_hash, "response_hash", 32);
@@ -284,11 +287,11 @@ export class FreeRelay {
       }
     } catch (err) {
       if (err instanceof SyntaxError || err instanceof ValidationError) {
-        throw new ReplyError("bad_stream", "The relay sent something that is not a reply", true);
+        throw new ReplyError("bad_stream", "Couldn’t load this free reply. Try again.", true);
       }
       throw err;
     }
-    throw new ReplyError("cut_off", "The relay ended this reply early", true);
+    throw new ReplyError("cut_off", "The reply stopped early. Try again.", true);
   }
 
   async #post(body: JsonRecord, signal: AbortSignal): Promise<Response> {
@@ -307,14 +310,14 @@ export class FreeRelay {
       });
     } catch (cause) {
       if (signal.aborted) throw abortError(signal);
-      throw new NetworkError(timeout.signal.aborted ? "The relay did not answer in time" : "Could not reach the free relay", { cause });
+      throw new NetworkError(timeout.signal.aborted ? "The free reply timed out. Try again." : "Couldn’t connect to free chat. Try again.", { cause });
     } finally {
       clearTimeout(timer);
     }
   }
 }
 
-const miscounted = () => new ReplyError("bad_stream", "The relay miscounted this free reply, so it was cut short. Nothing was paid.");
+const miscounted = () => new ReplyError("bad_stream", "We stopped this free reply because its token count was wrong. You weren’t charged.");
 
 /** The relay hashes a reply after Python's `strip`, which takes away other characters than `trim`. */
 function stripped(text: string): string {

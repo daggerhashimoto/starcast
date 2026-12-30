@@ -1,17 +1,18 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import type { DemoProvisionStep, FreeRelayHook, RelayModel, WalletHook } from "../hooks/index.js";
-import { daily, firstFree } from "./relayWords.js";
+import { number } from "./format.js";
+import { availableGuest, daily } from "./relayWords.js";
 import { Icon } from "./StarcastIcon.js";
 import { Bar, CopyValue, Notice, Spinner } from "./ui.js";
 
 /** What happens in each step, for somebody who has never used Stellar. */
 const steps = [
-  ["creating", "Making a key in this browser"],
+  ["creating", "Creating your wallet in this browser"],
   ["friendbot", "Getting XLM for network fees"],
-  ["trustline", "Letting it hold USDC"],
+  ["trustline", "Enabling USDC in your wallet"],
   ["faucet", "Getting test USDC"],
-  ["depositing", "Moving USDC into your balance"],
-  ["approving", "Letting this browser pay per token"],
+  ["depositing", "Depositing test USDC"],
+  ["approving", "Authorizing payments from this browser"],
   ["ready", "Done"],
 ] as const;
 
@@ -55,10 +56,10 @@ function ReplaceDemo({ wallet }: { wallet: WalletHook }) {
   return confirm ? (
     <>
       <Notice tone="warning">
-        Delete the old demo wallet? Without its secret key you will lose access to its funds. Reload this page first, in case it opens again.
+        Delete this demo wallet? Try reloading first. After deletion, you’ll need its secret key to access the funds.
       </Notice>
       <div className="setup-buttons">
-        <button type="button" className="btn destructive" onClick={() => void replace()}>Delete and start a new one</button>
+        <button type="button" className="btn destructive" onClick={() => void replace()}>Delete wallet and start over</button>
         <button type="button" className="btn" onClick={() => setConfirm(false)}>Cancel</button>
       </div>
     </>
@@ -92,13 +93,13 @@ export function Quickstart({ wallet, children }: QuickstartProps) {
       <Progress step={step} />
       {manual && wallet.address && (
         <div className="faucet-recovery">
-          <p>Copy this address and select Stellar Testnet at Circle. Resume once you have at least 0.20 USDC.</p>
+          <p>Copy your address. Choose Stellar Testnet on Circle’s site and request test USDC. Resume setup once you have at least 0.20 USDC.</p>
           <CopyValue value={wallet.address} label="wallet address" full />
           <Faucet url={wallet.manualFaucetUrl} />
         </div>
       )}
       {wallet.error && <Notice tone={manual ? "warning" : "error"}>
-        {manual ? "The automatic faucet couldn’t fund this wallet." : wallet.error}
+        {manual ? "We couldn’t add test USDC automatically." : wallet.error}
       </Notice>}
       {pending && step === "idle" && <div className="inline" role="status"><Spinner />Connecting wallet…</div>}
       {!pending && (manual ? (
@@ -122,16 +123,17 @@ interface StartProps {
   asked: boolean;
   encrypted: boolean;
   canQueue: boolean;
+  checkDeposit?: () => void;
   edit: () => void;
   free: (model: RelayModel) => void;
   demo: () => void;
   freighter: () => void;
 }
 
-/** Each choice says who can read the messages. Nothing leaves until the user chooses. */
-export function Start({ wallet, relay, asked, encrypted, canQueue, edit, free, demo, freighter }: StartProps) {
-  const model = firstFree(relay.models);
+export function Start({ wallet, relay, asked, encrypted, canQueue, checkDeposit, edit, free, demo, freighter }: StartProps) {
+  const model = availableGuest(relay);
   const guest = model?.guest;
+  const left = model && relay.quota(model)?.turnsLeft;
   const step = wallet.demoProvisionStep;
   const sendAction = wallet.hasDemoWallet ? "Resume & send" : "Set up & send";
   const choices = useRef<HTMLDivElement>(null);
@@ -142,30 +144,34 @@ export function Start({ wallet, relay, asked, encrypted, canQueue, edit, free, d
   useEffect(() => { if (!relay.loading) setHasAnswered(true); }, [relay.loading]);
   return (
     <Quickstart wallet={wallet}>
-      <div className="choices" role="group" aria-label="How to start" data-asked={asked} ref={choices} tabIndex={-1}
-        onKeyDown={event => { if (asked && event.key === "Escape") edit(); }}>
-        <button type="button" className="choice" onClick={demo}>
-          <Icon name={encrypted ? "guard" : "exposed"} size={22} className={encrypted ? "choice-icon" : "choice-icon warning"} />
+      <div className="choices" role="group" aria-label="How to start" data-asked={asked} ref={choices} tabIndex={-1}>
+        {checkDeposit ? <button type="button" className="choice" onClick={checkDeposit} aria-haspopup="dialog">
+          <Icon name="wallet" size={22} className="choice-icon warning" />
+          <span className="choice-name"><strong>Check deposit</strong></span>
+          <span className="choice-detail">Check your last deposit in Wallet before continuing.</span>
+          <span className="choice-action"><Icon name="launch" size={18} /></span>
+        </button> : <button type="button" className="choice" onClick={demo}>
+          <Icon name="wallet" size={22} className="choice-icon" />
           <span className="choice-name">
-            <strong>{encrypted ? "Private" : "Demo wallet"}</strong>
-            <span className={encrypted ? "positive" : "warning"}>{encrypted ? "End-to-end encrypted" : "Plaintext"}</span>
+            <strong>Demo wallet</strong>
+            {encrypted && <span className="positive">Encrypted</span>}
           </span>
           <span className="choice-detail">{step === "error" ? "Retry wallet setup." : wallet.hasDemoWallet ? "Resume the demo wallet in this browser." :
-            encrypted ? "Encrypted between you and the seller. Start with test USDC in a demo wallet." :
-            "This model doesn’t encrypt messages. Set up a wallet with test USDC."}</span>
+            "Try paid models with test USDC."}</span>
           <span className="choice-action">{asked && (canQueue ? sendAction : "Set up wallet")}<Icon name="send" size={18} /></span>
-        </button>
+        </button>}
         {guest && (
           <button type="button" className="choice" onClick={() => free(model)}>
-            <Icon name="relay" size={22} className="choice-icon warning" />
-            <span className="choice-name"><strong>Free</strong><span className="warning">Not end-to-end encrypted</span></span>
-            <span className="choice-detail">{daily(guest)} without a wallet. Starcast’s relay can read your messages.</span>
-            <span className="choice-action">{asked && "Send"}<Icon name="send" size={18} /></span>
+            <Icon name="relay" size={22} className="choice-icon" />
+            <span className="choice-name"><strong>Free</strong></span>
+            <span className="choice-detail">{left == null ? daily(guest) :
+              `${number(left)} free ${left === 1 ? "reply" : "replies"} left today`}. No wallet needed.</span>
+            <span className="choice-action">{asked && "Send free"}<Icon name="send" size={18} /></span>
           </button>
         )}
         {!guest && !hasAnswered && <span className="choice choice-gap" aria-hidden="true" />}
       </div>
-      <p className="setup-hint">{!asked && "Already have a wallet? "}<button type="button" className="text-link" onClick={freighter}>Connect Freighter</button>
+      <p className="setup-hint">{!asked && "Have a wallet? "}<button type="button" className="text-link" onClick={freighter}>Connect Freighter</button>
         {asked && <button type="button" className="text-link" onClick={edit}>Edit message</button>}
       </p>
     </Quickstart>

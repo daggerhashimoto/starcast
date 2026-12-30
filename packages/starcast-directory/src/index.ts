@@ -1,4 +1,6 @@
 export * from "./cors.js";
+export * from "./catalog.js";
+export * from "./history.js";
 export * from "./probe_funds.js";
 export * from "./quality.js";
 export * from "./registry.js";

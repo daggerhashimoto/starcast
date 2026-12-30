@@ -14,7 +14,10 @@ import { Ed25519Signer, verifyEd25519 } from "../src/lib/ed25519.js";
 import { InsufficientFundsError, NetworkError, ReceiptError, ReplyError, SellerResponseError } from "../src/lib/errors.js";
 import { decodeHeaderJson, encodeHeaderJson } from "../src/lib/headers.js";
 import { ManifestError, signManifest, verifyManifest } from "../src/lib/manifest.js";
-import { maxBillableInputTokens, turnCeilingNanodollars, turnNanodollars } from "../src/lib/metering.js";
+import { maxBillableInputTokens, nanodollarsToStroopsCeil, turnCeilingNanodollars, turnNanodollars } from "../src/lib/metering.js";
+import { requestBudget } from "../src/lib/turn_budget.js";
+import { ActivityJournal } from "../src/lib/activity.js";
+import { MemoryStorage } from "./support.js";
 import {
   ResponseHasher,
   pricingHashHex,
@@ -477,8 +480,12 @@ describe("channel", () => {
 
   test("a stopped reply is billed with a later request, and paid", async () => {
     const shop = await openShop();
-    const channel = await shop.channel();
+    const journal = new ActivityJournal(new MemoryStorage());
+    const channel = await shop.channel({ observe: journal.observe });
     await stopEarly(shop, channel);
+    const first = journal.getSnapshot().entries[0]!;
+    assert.equal(first.stage, "interrupted");
+    assert.equal(first.bill, undefined);
     // Until then the seller waits for the voucher without asking.
     shop.seller.now = () => Date.now() + 11_000;
     const { text } = await readAll(channel.infer(ask("next")));
@@ -488,6 +495,14 @@ describe("channel", () => {
     const ids = infers.map((r) => (decodeHeaderJson(r.headers["x-starcast-auth"]!, "auth") as { request_id: string }).request_id);
     assert.equal(ids.length, 3);
     assert.equal(ids[1], ids[2], "the same request, so that the seller cannot bill it twice");
+    const { entries } = journal.getSnapshot();
+    assert.equal(entries.length, 2, "a repeated request ID is a single attempt");
+    const late = entries.find(entry => entry.requestId === first.requestId)!;
+    assert.equal(late.stage, "authorized");
+    assert.equal(late.partial, true);
+    assert.equal(late.responseChecked, false);
+    assert.equal(late.bill!.seq, "1");
+    assert.equal(entries.find(entry => entry.requestId !== first.requestId)!.bill!.seq, "2");
     assert.equal((await channel.close())!.spentStroops, channel.voucher!.cumulativeAmountStroops);
   });
 
@@ -539,9 +554,11 @@ describe("channel", () => {
     shop.seller.offered = { ...offering, pricing_nusd: { ...offering.pricing_nusd, output: 2_400 } };
     const dear = await shop.channel({}, { maxAmountStroops: 100_000n });
     await readAll(dear.infer(ask("small")));
+    const required = nanodollarsToStroopsCeil(dear.cumulativeNusd + requestBudget(big, shop.seller.offered.pricing_nusd).maxNusd);
+    assert.ok(required > 200_000n, "even a template or cache write must fit");
     await readAll(dear.infer(big));
-    assert.equal(dear.reservedStroops, 200_000n);
-    assert.equal(shop.ledger.getChannel(dear.channelIdHex)!.reservedStroops, 200_000n);
+    assert.equal(dear.reservedStroops, required);
+    assert.equal(shop.ledger.getChannel(dear.channelIdHex)!.reservedStroops, required);
   });
 
   test("tops up when the seller asks for it, within the buyer's own limit", async () => {

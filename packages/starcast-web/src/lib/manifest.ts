@@ -54,7 +54,7 @@ export interface OfferingSpec {
   context_length: number;
   max_output_tokens: number;
   pricing_nusd: PricingNusd;
-  /** Left out means tools work. */
+  /** A strict tool requirement needs explicit support. */
   supports_tools?: boolean;
   /** The model may bill reasoning tokens that the buyer never sees as text. */
   supports_reasoning?: boolean;

@@ -7,6 +7,7 @@ import { ChatHistory } from "../src/lib/chat_history.js";
 import { ChatEngine, type ChatMessage, type FreeTurnOptions, buildRequest, toChatError } from "../src/lib/chat.js";
 import { DirectoryClient, type DirectoryOffering } from "../src/lib/directory.js";
 import { Ed25519Signer } from "../src/lib/ed25519.js";
+import { E2eeError } from "../src/lib/e2ee.js";
 import { InsufficientFundsError, NetworkError, WalletSetupError } from "../src/lib/errors.js";
 import { FreeRelay, type RelayModel } from "../src/lib/free_relay.js";
 import { BuyerSession } from "../src/lib/session.js";
@@ -156,6 +157,13 @@ describe("what goes wrong", () => {
     assert.equal(toChatError(new WalletSetupError("no_deposit", "x")).code, "no_deposit");
     assert.equal(toChatError(new InsufficientFundsError("x", 2n, 1n)).code, "insufficient_funds");
     assert.deepEqual(toChatError(new NetworkError("x")), { code: "offline", message: "x", retryable: true });
+    for (const reason of ["bad_key", "bad_message", "downgraded"] as const) {
+      const error = toChatError(new E2eeError(reason, "internal detail"));
+      assert.equal(error.code, "encryption_refused");
+      assert.equal(error.retryable, false);
+      assert.match(error.message, /another model/);
+      assert.doesNotMatch(error.message, /internal detail/);
+    }
     assert.equal(toChatError("odd").message, "odd");
   });
 });
@@ -222,6 +230,7 @@ describe("what is stored", () => {
       "omittedMessages",
       "reasoning",
       "receipt",
+      "recipient",
       "role",
       "status",
       "text",
@@ -350,11 +359,11 @@ describe("a seller without encryption", () => {
     assert.deepEqual(new ChatEngine({ storage }).getSnapshot().threads, chats.getSnapshot().threads);
   });
 
-  test("leaves nothing out for the next one that is encrypted", async () => {
+  test("withholds the other seller’s messages even on a return to encrypted chat", async () => {
     await send("one");
     await sendOpen("two");
     await send("three");
-    assert.deepEqual([last().encrypted, last().withheldMessages], [true, undefined]);
+    assert.deepEqual([last().encrypted, last().withheldMessages], [true, 2]);
     assert.equal(buildRequest(offering, active().messages, "next").request.messages.length, 7);
   });
 });
@@ -493,8 +502,9 @@ describe("the list of chats", () => {
     await send("hello");
     assert.equal(active().offeringId, target.id);
     chats.selectOffering("another/model");
-    assert.equal(active().offeringId, "another/model");
-    assert.equal(new ChatEngine({ storage }).getSnapshot().threads[0]!.offeringId, "another/model");
+    assert.equal(chats.getSnapshot().activeThreadId, null);
+    assert.equal(chats.getSnapshot().newChatOfferingId, "another/model");
+    assert.equal(new ChatEngine({ storage }).getSnapshot().threads[0]!.offeringId, target.id);
   });
 
   test("the effort belongs to the chat, reaches the seller and is kept", async () => {

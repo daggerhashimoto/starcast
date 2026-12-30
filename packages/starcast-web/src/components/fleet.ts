@@ -6,8 +6,8 @@ export type Telemetry = ReadonlyMap<string, OfferingTelemetry>;
 
 export const scoreOf = (item: DirectoryOffering, probe?: OfferingTelemetry) => item.qualityScore ?? probe?.qualityScore ?? null;
 
-/** A TEE counts only with an attestation in the signed listing, whatever the seller calls its GPU. */
-export const isTee = (item: DirectoryOffering) => item.offering.verification_tier === "tee_e2ee";
+/** A link is evidence to inspect. This client does not have a hardware verifier. */
+export const hasTeeLink = (item: DirectoryOffering) => !!item.offering.tee_attestation_url;
 
 export function median(values: readonly number[]): number | null {
   if (values.length === 0) return null;
@@ -29,13 +29,13 @@ export function axisTicks(highest: number): number[] {
 export function fleetStats(offerings: readonly DirectoryOffering[]) {
   const speeds = offerings.map(item => item.tokensPerSec).filter(present);
   return {
-    models: offerings.length,
+    models: new Set(offerings.map(item => item.offering.service_id)).size,
+    listings: offerings.length,
     /** Sellers with a verified listing. A seller may list several models on one GPU. */
     sellers: new Set(offerings.map(item => item.sellerPk)).size,
     encrypted: offerings.filter(item => item.supportsE2ee).length,
-    tee: offerings.filter(isTee).length,
-    /** Each listing's probed speed, added up. */
-    throughput: speeds.length ? speeds.reduce((sum, speed) => sum + speed, 0) : null,
+    linked: offerings.filter(hasTeeLink).length,
+    medianSpeed: median(speeds),
     fastest: speeds.length ? Math.max(...speeds) : null,
     medianTtft: median(offerings.map(item => item.ttftMs).filter(present)),
     highestOutputPrice: Math.max(0, ...offerings.map(item => item.offering.pricing_nusd.output)),

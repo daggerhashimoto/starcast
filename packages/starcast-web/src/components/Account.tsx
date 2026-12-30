@@ -36,16 +36,16 @@ export function AccountSummary({ account, sellerOnly = false }: { account: Accou
       {!sellerOnly && <CopyValue value={account.address} label="account address" />}
       <dl className="account-totals">
         <div><dt>{sellerOnly ? "Finalized points" : "As a seller"}</dt><dd>{number(account.sellerPoints)}</dd></div>
-        <div><dt>{sellerOnly ? "This epoch so far" : "Seller, this epoch"}</dt><dd>{number(account.provisionalSellerPoints)}</dd></div>
+        <div><dt>{sellerOnly ? "This week so far" : "Seller this week"}</dt><dd>{number(account.provisionalSellerPoints)}</dd></div>
         {!sellerOnly && (
           <>
             <div><dt>As a buyer</dt><dd>{number(account.buyerPoints)}</dd></div>
-            <div><dt>Buyer, this epoch</dt><dd>{number(account.provisionalBuyerPoints)}</dd></div>
+            <div><dt>Buyer this week</dt><dd>{number(account.provisionalBuyerPoints)}</dd></div>
           </>
         )}
       </dl>
-      {account.epochs.length === 0 ? <p>No epoch history yet.</p> : (
-        <ul className="account-epochs" aria-label="Epoch history and eligibility">
+      {account.epochs.length === 0 ? <p>No weekly scores yet.</p> : (
+        <ul className="account-epochs" aria-label="Weekly scores and eligibility">
           {account.epochs.map(epoch => {
             const flags = groupFlags(epoch.flags.filter(flag => !sellerOnly || flag.role === "seller"));
             return (
@@ -54,7 +54,7 @@ export function AccountSummary({ account, sellerOnly = false }: { account: Accou
                   <strong>{epoch.epochId}</strong>
                   <span>{pretty(epoch.status)}, {number(epoch.sellerPoints)}{sellerOnly ? " points" : ` as seller, ${number(epoch.buyerPoints)} as buyer`}</span>
                 </div>
-                {flags.length === 0 ? <p>No channels were filtered out.</p> : flags.map(flag => {
+                {flags.length === 0 ? <p>No exclusions listed.</p> : flags.map(flag => {
                   const { label, detail } = explainReason(flag.reason, flag.effect);
                   return (
                     <div className="eligibility" key={`${flag.role} ${flag.reason} ${flag.effect}`}>

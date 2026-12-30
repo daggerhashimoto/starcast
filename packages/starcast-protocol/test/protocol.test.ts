@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { Keypair, StrKey } from "@stellar/stellar-sdk";
 import {
@@ -521,6 +522,51 @@ function fundedLedger(): InMemoryLedger {
 }
 const refuses = (run: () => Promise<unknown>, code: string) =>
   assert.rejects(run, (err) => err instanceof SettlementError && err.code === code, code);
+
+interface MarketChannelExample {
+  id: string; title: string; lock: number; turn_nusd: number[]; cumulative_stroops: number[];
+  settled: number; seller: number; fee: number; released: number;
+}
+const examples: { channels: MarketChannelExample[] } = JSON.parse(readFileSync(
+  new URL("../../../../../testdata/market/acceptance.json", import.meta.url), "utf8"));
+for (const row of examples.channels) test(`${row.id} ${row.title}`, async () => {
+  const ledger = fundedLedger();
+  const adapter = ledger.adapterFor(seller.stellarAddress);
+  const { channelIdHex } = reserveFields;
+  const initial = ledger.getBuyer(buyer.stellarAddress)!.availableStroops;
+  await adapter.openChannel(signReserveAuth(buyer, domain, { ...reserveFields, maxAmountStroops: BigInt(row.lock) }));
+  const reserved = ledger.getBuyer(buyer.stellarAddress)!;
+  assert.equal(reserved.lockedStroops, BigInt(row.lock));
+  const beforeRelease = reserved.availableStroops;
+  const meter = new ChannelMeter();
+  // The examples give already-metered nanodollars. Feed them at one nUSD per unit to exercise cumulative rounding.
+  const vouchers = row.turn_nusd.map((n, i) => {
+    assert.equal(meter.addTurn(usage({ input_tokens: n }), { ...pricing, input: 1 }), BigInt(n));
+    assert.equal(meter.cumulativeStroops, BigInt(row.cumulative_stroops[i]!));
+    return signSpendingAuth(buyer, domain, { channelIdHex, seq: BigInt(i + 1), cumulativeAmountStroops: meter.cumulativeStroops,
+      usageHashHex: "00".repeat(32), receiptHashHex: "00".repeat(32) });
+  });
+  if (row.id === "V05" || row.id === "V06") {
+    ledger.requestClose(buyer.stellarAddress, channelIdHex);
+    ledger.sequence += 179;
+    assert.throws(() => ledger.finalizeTimeoutClose(channelIdHex), /still has time/);
+    if (row.id === "V05") {
+      ledger.sequence++;
+      ledger.finalizeTimeoutClose(channelIdHex);
+    }
+  }
+  const voucher = vouchers.at(-1)!;
+  const expected = row.settled ? "settled" : "refunded";
+  assert.equal((await adapter.closeChannel(voucher)).value, expected);
+  assert.deepEqual(await adapter.closeChannel(voucher), { value: expected, txHash: null });
+  const final = ledger.getBuyer(buyer.stellarAddress)!;
+  assert.equal(initial - final.availableStroops, BigInt(row.settled));
+  assert.equal(final.availableStroops - beforeRelease, BigInt(row.released));
+  assert.equal(final.lockedStroops, 0n);
+  assert.equal(final.activeChannels, 0);
+  assert.equal(ledger.payouts.get(seller.stellarAddress), BigInt(row.seller));
+  assert.equal(ledger.treasury, BigInt(row.fee));
+});
 
 test("the in-memory ledger enforces the contract's checks on open", async () => {
   const ledger = fundedLedger();

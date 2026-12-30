@@ -30,6 +30,7 @@ import {
   type HardwareHint,
   type JsonRecord,
   type OfferingSpec,
+  type PricingNusd,
   SETTLEMENT_CHAINS,
   type SettlementChain,
   classifyHost,
@@ -37,21 +38,45 @@ import {
   readBaseUrl,
   readOffering,
   readOneOf,
+  readPricing,
   readRecord,
+  readString,
   redactSecrets,
   shellQuote,
 } from "@starcast/protocol";
 import { Account, Asset, Keypair, Networks, Operation, StrKey, TransactionBuilder } from "@stellar/stellar-sdk";
 import { readNodeConfig, readSellerSecret } from "./config.js";
 import type { StarcastNodeOptions } from "./node.js";
+import { PRICE_REVIEW, instructions, priceConflicts, recoveryPlan, sellerState } from "./operator.js";
 import type { SellerPlugin } from "./plugin.js";
 import type { PluginName } from "./plugins/index.js";
+import { contextLimit, loadedContexts } from "./plugins/model_server.js";
+import { qualifyGenerated } from "./qualify.js";
+import { FileChannelStore } from "./store.js";
 
-export const SELL_USAGE = `Usage: starcast-node sell [options]     Set up a seller and start it
+export const SELL_USAGE = `Usage: starcast-node sell [options]     Review a seller listing
        starcast-node init [options]     The same as sell --write-only
 
-Finds a model server on this machine (Ollama, LM Studio, vLLM or SGLang), makes a seller key, writes
-the config file and starts selling through the directory. No port has to be open.
+The default is a dry run. Discovery reads local model metadata. A dry run never starts inference,
+creates a key, prepares a wallet or publishes an offer. Use --json for an importable local report.
+
+  --discover                List the local chat servers and model IDs; no inference
+  --source <type>           local, self-operated or hosted. Hosted offers stay private.
+  --provider <slug>         Processor declaration for a hosted draft
+  --seller-address <G...>   Require this settlement account before publication
+  --cache-read <n>          Whole nUSD per cache read token (defaults to 1/5 input)
+  --cache-write <n>         Whole nUSD per cache write token (defaults to input)
+  --long-threshold <n>      Input threshold. Requires --long-in, --long-out, --long-read, --long-write
+  --max-output <n>          Per-reply output cap, no larger than the declared context
+  --concurrency <n>         Concurrent streams (default 1)
+  --max-channels <n>        Open channels (default 12)
+  --min-reserve <n>         Minimum buyer reserve in stroops (default 100000)
+  --tools                   Request tool checks. A failed check withholds the claim.
+  --test-local              Run the local compatibility pack without publishing or paying on-chain
+  --publish                 Qualify the local backend and start the seller. May fund the Testnet
+                            seller via Friendbot and create its USDC trustline through Horizon.
+  --confirm-rights          Required for tests and publication. Confirms the right to serve this
+                            model and use the selected machine. Hosted billing needs a private pilot.
 
   --backend <name>          ollama, lmstudio, vllm, sglang, openai-compat or anthropic-compat
   --base-url <url>          Where the model server is, such as http://127.0.0.1:8000/v1
@@ -63,15 +88,16 @@ the config file and starts selling through the directory. No port has to be open
   --config-out <path>       Default: ~/.starcast/node/config.json
   --secret-out <path>       The seller's key, made if it is missing. Default: ~/.starcast/node/seller.secret,
                             and on Mainnet ~/.starcast/node/seller-mainnet.secret
-  --dry-run                 Print the config. Write, send and start nothing
+  --dry-run                 Print a sanitized draft. No publication, account setup or inference.
+  --json                    One sanitized discovery, draft or local test report
   --write-only              Write the files and prepare the account, but do not start
   --non-interactive         Ask nothing
 
   --chain <chain>           stellar-testnet (default) or stellar-mainnet, which also needs:
   --directory <url>, --channels-contract <C...>, --deposits-contract <C...>, --rpc-url <url>
 
-Without options, the config of the last run is used again. If that one is for Mainnet, it also takes
---chain stellar-mainnet, so that nobody sells for real money by accident.
+Without options, review the config of the last run. Mainnet requires explicit confirmation.
+STARCAST_STATE_DIR replaces ~/.starcast for the config and seller key. Voucher storage uses data_dir.
 `;
 
 // ---------------------------------------------------------------------------
@@ -139,11 +165,13 @@ export async function probeServer(
   const isOllama = backend === "ollama";
   const url = isOllama ? new URL("/api/tags", baseUrl) : `${baseUrl}/models`;
   const reply = await getJson(url, timeoutMs, { headers });
+  const loaded = await loadedContexts(backend, baseUrl, (path) => getJson(new URL(path, baseUrl), timeoutMs, { headers }));
   const models = readArray(isOllama ? reply.models : reply.data, "models", 10_000).flatMap((entry) => {
     const model = readRecord(entry, "model");
     const id = isOllama ? model.name : model.id;
     if (typeof id !== "string" || !id || NOT_A_CHAT_MODEL.test(id)) return [];
-    return [{ id, ...(isCount(model.max_model_len) ? { contextLength: model.max_model_len } : {}) }];
+    const contextLength = contextLimit(isCount(model.max_model_len) ? model.max_model_len : undefined, loaded.get(id));
+    return [{ id, ...(contextLength ? { contextLength } : {}) }];
   });
   return { backend, baseUrl, models };
 }
@@ -167,32 +195,20 @@ interface ModelDetails {
 async function readModelDetails({ backend, baseUrl, models }: ModelServer, model: string): Promise<ModelDetails> {
   const ask = (path: string, init?: RequestInit) =>
     getJson(new URL(path, baseUrl), PROBE_TIMEOUT_MS, init).catch((): JsonRecord => ({}));
-  const named = (list: unknown, key: string) =>
-    (Array.isArray(list) ? (list as JsonRecord[]) : []).find((entry) => entry?.[key] === model);
+  const reported = models.find(({ id }) => id === model)?.contextLength;
 
   if (backend === "ollama") {
-    const [running, shown] = await Promise.all([
-      ask("/api/ps"),
-      ask("/api/show", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ model }),
-      }),
-    ]);
-    const loaded = named(running.models, "name")?.context_length;
+    const shown = await ask("/api/show", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model }),
+    });
     const set = Number(/^num_ctx\s+(\d+)/m.exec(String(shown.parameters ?? ""))?.[1]);
     return {
-      contextLength: isCount(loaded) ? loaded : isCount(set) ? set : DEFAULT_CONTEXT_LENGTH,
+      contextLength: reported ?? (isCount(set) ? set : DEFAULT_CONTEXT_LENGTH),
       ...(Array.isArray(shown.capabilities) ? { supportsTools: shown.capabilities.includes("tools") } : {}),
     };
   }
-  if (backend === "lmstudio") {
-    const loaded = named((await ask("/api/v0/models")).data, "id")?.loaded_context_length;
-    return { contextLength: isCount(loaded) ? loaded : DEFAULT_CONTEXT_LENGTH };
-  }
-  const readsItself = backend === "vllm" || backend === "sglang";
-  const reported = models.find(({ id }) => id === model)?.contextLength;
-  if (reported && readsItself) return {};
   return { contextLength: reported ?? DEFAULT_CONTEXT_LENGTH };
 }
 
@@ -348,6 +364,45 @@ export async function checkPlugins(plugins: readonly SellerPlugin[]): Promise<Pl
 
 const starcastDir = () => join(homedir(), ".starcast");
 
+/** Match the CLI's config and key location. Keep the independent voucher store in readNodeConfig. */
+export function sellerHome(env: NodeJS.ProcessEnv): string {
+  return resolve(env.STARCAST_STATE_DIR?.trim() || starcastDir(), "node");
+}
+
+/** A guided setup approves the complete rate card, including cache and long-context prices. */
+export function reviewedPrices(config: JsonRecord): ReadonlyMap<string, PricingNusd> | undefined {
+  if (!config.onboarding) return undefined;
+  const rates = new Map<string, PricingNusd>();
+  for (const entry of readArray(config.plugins, "plugins", 32)) {
+    const plugin = readRecord(entry, "plugin");
+    for (const item of readArray(plugin.offerings ?? [], "offerings", 64)) {
+      const offer = readRecord(item, "offering");
+      const id = readString(offer.service_id, "service_id", 128);
+      if (rates.has(id)) throw new Error("Use distinct service IDs in a guided setup.");
+      rates.set(id, readPricing(offer.pricing_nusd));
+    }
+  }
+  return rates;
+}
+
+/** Shared by the two publish commands and the CLI's local --check. No account or model calls. */
+export async function reviewStartup(config: JsonRecord, options: StarcastNodeOptions) {
+  const marker = await sellerState(options, options.requireState ? "require" : "inspect");
+  if (marker.initialized && marker.version === 1) {
+    throw new Error("Upgrade the legacy seller marker offline with manage initialize --upgrade --apply.");
+  }
+  const recovery = await recoveryPlan(options);
+  const reviewed = reviewedPrices(config);
+  if (!reviewed || !(options.store instanceof FileChannelStore)) return recovery;
+  const seller = readRecord(config.onboarding, "onboarding").seller_address;
+  if (seller != null && seller !== options.signer.stellarAddress) throw new Error("Settlement account changed");
+  options.reviewedPrices = reviewed;
+  const conflicts = priceConflicts(await instructions(options.store.directory), reviewed);
+  if (!conflicts.length) return recovery;
+  if (!recovery) throw new Error(PRICE_REVIEW);
+  return { ...recovery, withheld_for_price: conflicts };
+}
+
 /** New folders are private. An existing one is only changed if it is Starcast's own. */
 function makePrivateDir(dir: string): void {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -468,12 +523,17 @@ export async function prepareTestnetAccount(secret: string, options: TestnetOpti
     if (response.status === 404) return null;
     if (!response.ok) throw new Error(`Horizon answered HTTP ${response.status}`);
     const account = readRecord(await response.json(), "account");
+    if (account.account_id !== undefined && account.account_id !== address) throw new Error("Horizon returned another settlement account");
+    const balances = readArray(account.balances, "balances", 1_000).map(entry => readRecord(entry, "balance"));
+    const xlm = balances.find(entry => entry.asset_type === "native")?.balance;
+    if (typeof xlm !== "string" || !/^\d+(\.\d{1,7})?$/.test(xlm) || !/[1-9]/.test(xlm)) {
+      throw new Error("The seller needs XLM for transaction fees");
+    }
+    const line = balances.find(entry => entry.asset_code === "USDC" && entry.asset_issuer === USDC_ISSUER);
+    if (line?.is_authorized === false) throw new Error("The seller's USDC trustline is not authorized");
     return {
       sequence: String(account.sequence),
-      trustsUsdc: readArray(account.balances, "balances", 1_000).some((entry) => {
-        const { asset_code, asset_issuer } = readRecord(entry, "balance");
-        return asset_code === "USDC" && asset_issuer === USDC_ISSUER;
-      }),
+      trustsUsdc: line !== undefined,
     };
   };
   const readUntil = async (isReady: (account: Awaited<ReturnType<typeof read>>) => boolean) => {
@@ -551,6 +611,26 @@ export interface SellOptions {
 }
 
 const FLAGS = {
+  discover: { type: "boolean" },
+  json: { type: "boolean" },
+  tools: { type: "boolean" },
+  "test-local": { type: "boolean" },
+  publish: { type: "boolean" },
+  "confirm-rights": { type: "boolean" },
+  "source": { type: "string" },
+  "provider": { type: "string" },
+  "cache-read": { type: "string" },
+  "cache-write": { type: "string" },
+  "long-threshold": { type: "string" },
+  "long-in": { type: "string" },
+  "long-out": { type: "string" },
+  "long-read": { type: "string" },
+  "long-write": { type: "string" },
+  "max-output": { type: "string" },
+  "concurrency": { type: "string" },
+  "max-channels": { type: "string" },
+  "min-reserve": { type: "string" },
+  "seller-address": { type: "string" },
   backend: { type: "string" },
   "base-url": { type: "string" },
   "api-key-env": { type: "string" },
@@ -571,7 +651,8 @@ const FLAGS = {
   help: { type: "boolean" },
 } as const;
 /** These do not change what the config says. */
-const RUN_FLAGS = ["config-out", "secret-out", "dry-run", "write-only", "non-interactive", "help"];
+const RUN_FLAGS = ["config-out", "secret-out", "dry-run", "write-only", "non-interactive", "help",
+  "publish", "confirm-rights", "discover", "json", "test-local"];
 
 type Values = ReturnType<typeof parseArgs<{ options: typeof FLAGS }>>["values"];
 
@@ -650,7 +731,7 @@ async function findServer(values: Values, options: SellOptions, ask: Ask | undef
       );
     }
     for (const { backend, baseUrl, models } of ready) {
-      options.log(`Found:   ${LABELS[backend]} at ${baseUrl} (${models.map(({ id }) => id).slice(0, 5).join(", ")})`);
+      options.log(`Found:   ${LABELS[backend]} at ${baseUrl} (${models.map(({ id }) => safeModel(id)).slice(0, 5).join(", ")})`);
     }
     return choose(ask, "Which server sells", ready, ({ backend, baseUrl }) => `${LABELS[backend]} at ${baseUrl}`);
   }
@@ -662,6 +743,18 @@ async function findServer(values: Values, options: SellOptions, ask: Ask | undef
   const raw = values["base-url"] ?? standard;
   if (!raw) throw new Error(`--backend ${backend} needs --base-url.`);
   const baseUrl = readBaseUrl(raw, "--base-url", { allowLocal: true });
+  if (values.publish || values["test-local"]) {
+    if (values.source === "hosted" || !values.source && (!isThisMachine(baseUrl) || !standard)) {
+      throw new Error("Hosted API drafts cannot run local tests or publish. Review the private pilot instructions.");
+    }
+    if (!isThisMachine(baseUrl) && (values["test-local"] || values.source === "local")) {
+      throw new Error("Local checks require a loopback model server");
+    }
+  }
+  if (!isThisMachine(baseUrl) && !values["write-only"] && !values.publish && !values["test-local"]) {
+    if (!values.model) throw new Error("A remote draft needs --model because discovery is local only.");
+    return { backend, baseUrl, models: [{ id: values.model }] };
+  }
   const key = apiKeyEnv ? options.env[apiKeyEnv]?.trim() : undefined;
   if (apiKeyEnv && !key) throw new Error("The variable named by --api-key-env is not set.");
   try {
@@ -681,7 +774,7 @@ async function chooseModel(values: Values, server: ModelServer, ask: Ask | undef
   if (values.model) {
     const listsAll = (LOCAL_BACKENDS as readonly string[]).includes(backend);
     if (listsAll && !models.some(({ id }) => id === values.model)) {
-      const names = models.map(({ id }) => id).join(", ") || "none";
+      const names = models.map(({ id }) => safeModel(id)).join(", ") || "none";
       throw new Error(`${LABELS[backend]} does not serve the model in --model. It has: ${names}.`);
     }
     // Everybody could read it in the directory.
@@ -689,10 +782,118 @@ async function chooseModel(values: Values, server: ModelServer, ask: Ask | undef
     return values.model;
   }
   if (models.length === 0) throw new Error(`${LABELS[backend]} has no chat model. Load one, or pass --model.`);
-  return (await choose(ask, "Which model", models, ({ id }) => id)).id;
+  return (await choose(ask, "Which model", models, ({ id }) => safeModel(id))).id;
 }
 
 const MAX_PRICE_NUSD = 1_000_000_000;
+
+/** Keep the seller inputs and the browser-safe projection identical in the standalone CLI. */
+const PLAN_FLAGS = ["source", "provider", "cache-read", "cache-write", "long-threshold", "long-in", "long-out", "long-read", "long-write", "max-output", "concurrency", "max-channels", "min-reserve", "seller-address"] as const;
+type SellerInputs = Partial<Record<(typeof PLAN_FLAGS)[number], string>> & { tools?: boolean };
+const safeModel = (value: string) => {
+  const id = serviceIdFor(value);
+  if (redactSecrets(value) !== value || /(?:^|\/)(?:sk-|xai-|AIza|hf_)/i.test(id)) {
+    throw new Error("Use a public model ID without credentials.");
+  }
+  return id;
+};
+
+function configurePlan(config: JsonRecord, args: SellerInputs, server: ModelServer, model: string) {
+  const plugin = readRecord((config.plugins as unknown[])[0], "plugin");
+  const offer = readRecord((plugin.offerings as unknown[])[0], "offer");
+  const price = readRecord(offer.pricing_nusd, "pricing_nusd");
+  const id = safeModel(model);
+  const limit = (name: keyof SellerInputs, fallback: number, max: number, min = 1) =>
+    args[name] === undefined ? fallback : readCount(String(args[name]), `--${name}`, min, max);
+  const reported = server.models.find((item) => item.id === model)?.contextLength;
+  const context = Number(offer.context_length ?? reported ?? DEFAULT_CONTEXT_LENGTH);
+  if (reported && context > reported) {
+    throw new Error("--context-length exceeds the server's reported limit of " + reported + " tokens. Reload the model or lower the offer.");
+  }
+  if (!Number.isSafeInteger(context) || context < 1 || context > 100_000_000) {
+    throw new Error("Context must fit the server's advertised limit");
+  }
+  offer.context_length = context;
+  offer.max_output_tokens = limit("max-output", Math.min(context, 4_096), Math.min(context, 10_000_000));
+  price.cache_read = limit("cache-read", Number(price.cache_read), MAX_PRICE_NUSD, 0);
+  price.cache_write = limit("cache-write", Number(price.cache_write), MAX_PRICE_NUSD, 0);
+  const longNames = ["long-in", "long-out", "long-read", "long-write"] as const;
+  if (args["long-threshold"] !== undefined || longNames.some((name) => args[name] !== undefined)) {
+    if (args["long-threshold"] === undefined || longNames.some((name) => args[name] === undefined)) {
+      throw new Error("Long-context pricing needs a threshold and all four long rates.");
+    }
+    price.long_context_threshold = limit("long-threshold", 0, context - 1);
+    const longPrice = (name: typeof longNames[number]) => limit(name, 0, MAX_PRICE_NUSD, 0);
+    price.long_context = { input: longPrice("long-in"), output: longPrice("long-out"),
+      cache_read: longPrice("long-read"), cache_write: longPrice("long-write") };
+  }
+  const source = readOneOf(args.source ?? (isThisMachine(server.baseUrl) &&
+    (LOCAL_BACKENDS as readonly string[]).includes(server.backend) ? "local" : "hosted"), "--source",
+    ["local", "self-operated", "hosted"] as const);
+  if (source === "local" && !isThisMachine(server.baseUrl)) throw new Error("Local discovery requires a loopback backend");
+  if (args.provider !== undefined && (source !== "hosted" || !/^[a-z][a-z0-9-]{0,31}$/.test(args.provider))) {
+    throw new Error("Use a lowercase provider slug with a hosted draft");
+  }
+  const alias = source === "hosted" ? (args.provider ? `starcast/hosted/${args.provider}/${id}` : null) : `starcast/local/${id}`;
+  if (alias && alias.length > 128) throw new Error("Choose a shorter model ID for the processor declaration");
+  const seller = args["seller-address"];
+  if (seller !== undefined && !StrKey.isValidEd25519PublicKey(seller)) {
+    throw new Error("Use the public Stellar settlement address");
+  }
+  if (args.tools && offer.supports_tools === false) throw new Error("The backend reports no tool support");
+  offer.supports_tools = args.tools === true;
+  offer.aliases = alias ? [alias] : [];
+  const policy = {
+    max_concurrent_turns: limit("concurrency", 1, 10_000),
+    max_open_channels: limit("max-channels", 12, 720),
+    min_reserve_stroops: String(limit("min-reserve", 100_000, Number.MAX_SAFE_INTEGER)),
+  };
+  return { ...config, policy, onboarding: {
+    version: 1, source, backend: server.backend, seller_address: seller ?? null,
+    reported_context: reported ?? null,
+  } };
+}
+
+function publicPlan(config: JsonRecord, tests: unknown[] = []) {
+  const raw = readRecord(config.onboarding, "onboarding. A saved legacy config needs a fresh --backend draft");
+  const source = readOneOf(raw.source, "source", ["local", "self-operated", "hosted"] as const);
+  const backend = readOneOf(raw.backend, "backend", BACKENDS);
+  const plugin = readRecord(readArray(config.plugins, "plugins", 1)[0], "plugin");
+  const offer = readRecord(readArray(plugin.offerings, "offerings", 1)[0], "offering");
+  const id = safeModel(String(offer.service_id));
+  const policy = readRecord(config.policy, "policy");
+  const seller = raw.seller_address;
+  if (seller != null && (typeof seller !== "string" || !StrKey.isValidEd25519PublicKey(seller))) {
+    throw new Error("Invalid settlement address in saved config");
+  }
+  return {
+    kind: "seller_plan", version: 1, chain: config.chain, endpoint_mode: "tunnel", source, backend,
+    seller_address: seller ?? null, published: false, paid_probe: false,
+    reported_context: raw.reported_context == null ? null : Number(raw.reported_context),
+    offer: {
+      service_id: id, context_length: Number(offer.context_length), max_output_tokens: Number(offer.max_output_tokens),
+      supports_tools: offer.supports_tools === true, pricing_nusd: readPricing(offer.pricing_nusd),
+      processor: source !== "hosted" ? "seller" :
+        (Array.isArray(offer.aliases) && typeof offer.aliases[0] === "string" ?
+          /^starcast\/hosted\/([a-z][a-z0-9-]{0,31})\//.exec(offer.aliases[0])?.[1] ?? null : null),
+    },
+    policy: {
+      max_concurrent_turns: Number(policy.max_concurrent_turns),
+      max_open_channels: Number(policy.max_open_channels),
+      min_reserve_stroops: String(readCount(String(policy.min_reserve_stroops), "min_reserve_stroops", 1, Number.MAX_SAFE_INTEGER)),
+    },
+    tests,
+  };
+}
+
+function localInventory(servers: ModelServer[]) {
+  return { version: 1, kind: "seller_discovery", servers: servers.map((server) => ({
+    backend: server.backend, models: server.models.map(({ id, contextLength }) => ({
+      service_id: safeModel(id), exact: safeModel(id) === id, reported_context: contextLength ?? null,
+    })),
+  })) };
+}
+
 
 async function choosePrice(
   values: Values,
@@ -717,7 +918,7 @@ async function makeConfig(values: Values, options: SellOptions, ask: Ask | undef
   const network = readNetwork(values);
   const server = await findServer(values, options, ask);
   const model = await chooseModel(values, server, ask);
-  const details = await readModelDetails(server, model);
+  const details = isThisMachine(server.baseUrl) ? await readModelDetails(server, model) : {};
   const contextLength = values["context-length"]
     ? readCount(values["context-length"], "--context-length", 1, 100_000_000)
     : details.contextLength;
@@ -729,7 +930,7 @@ async function makeConfig(values: Values, options: SellOptions, ask: Ask | undef
   const priceIn = await choosePrice(values, "price-in", 100, server, ask);
   const priceOut = await choosePrice(values, "price-out", 400, server, ask);
   options.log(`Price:   $${priceIn / 1000} in, $${priceOut / 1000} out per million tokens`);
-  return buildNodeConfig({
+  return configurePlan(buildNodeConfig({
     network,
     backend: server.backend,
     baseUrl: server.baseUrl,
@@ -740,7 +941,7 @@ async function makeConfig(values: Values, options: SellOptions, ask: Ask | undef
     ...(values["api-key-env"] ? { apiKeyEnv: values["api-key-env"] } : {}),
     ...(contextLength ? { contextLength } : {}),
     ...(details.supportsTools === undefined ? {} : { supportsTools: details.supportsTools }),
-  });
+  }), values, server, model);
 }
 
 const errorText = (err: unknown) => redactSecrets(err instanceof Error ? err.message : String(err));
@@ -754,8 +955,19 @@ export async function runSell(args: string[], options: SellOptions): Promise<num
     log(SELL_USAGE.trimEnd());
     return 0;
   }
-  const ask = values["non-interactive"] ? undefined : options.ask;
-  const nodeDir = join(starcastDir(), "node");
+  if ([values["dry-run"], values["write-only"], values["test-local"], values.discover, values.publish].filter(Boolean).length > 1 ||
+      (values.json && (values["write-only"] || values.publish))) throw new Error("Choose one seller operation");
+  if ((values.publish || values["test-local"]) && !values["confirm-rights"]) {
+    throw new Error("Review the model source, costs and distribution terms before adding --confirm-rights.");
+  }
+  if (values.discover) {
+    const inventory = localInventory(await detectLocalServers(options.probe));
+    log(JSON.stringify(inventory, null, 2));
+    if (!inventory.servers.length && !values.json) log("Start Ollama, LM Studio, vLLM or SGLang and retry.");
+    return 0;
+  }
+  const ask = values["non-interactive"] || values.json ? undefined : options.ask;
+  const nodeDir = sellerHome(env);
   const configPath = resolve(values["config-out"] ?? join(nodeDir, "config.json"));
 
   const wantedChain =
@@ -764,9 +976,15 @@ export async function runSell(args: string[], options: SellOptions): Promise<num
   const saved = !isShaped && existsSync(configPath) ? readConfigFile(configPath) : null;
   // Another chain than that of the last run takes a new config.
   const reuses = saved !== null && (!wantedChain || (saved.chain ?? TESTNET.chain) === wantedChain);
-  const config = reuses ? saved : await makeConfig(values, options, ask);
+  const config = reuses ? saved : await makeConfig(values, values.json ? { ...options, log: () => {} } : options, ask);
+  const dry = !values["write-only"] && !values.publish && !values["test-local"];
+  if ((values.publish || values["test-local"]) && readRecord(config.onboarding, "seller onboarding").source === "hosted") {
+    throw new Error("Hosted API drafts cannot run local tests or publish. Review the private pilot instructions.");
+  }
   // Before a key is made, so that a refused config leaves nothing behind.
-  const { chain } = readNodeConfig(config, Keypair.random().secret()).settlement;
+  const checked = readNodeConfig(dry ? { ...config, plugins: (config.plugins as JsonRecord[]).map((item) =>
+    ({ ...item, api_key_env: undefined })) } : config, Keypair.random().secret());
+  const { chain } = checked.settlement;
   const isMainnet = chain === "stellar-mainnet";
   if (isMainnet && !wantedChain) await confirmMainnet(configPath, ask);
   const testnetSecretPath = join(nodeDir, "seller.secret");
@@ -775,14 +993,17 @@ export async function runSell(args: string[], options: SellOptions): Promise<num
     givenSecretPath ?? (isMainnet ? join(nodeDir, "seller-mainnet.secret") : testnetSecretPath),
   );
 
-  if (values["dry-run"]) {
-    log(JSON.stringify(config, null, 2));
-    log("Dry run: nothing was written, sent or started.");
-    return 0;
+  if (dry || values["test-local"]) {
+    const tests = values["test-local"] ? await qualifyGenerated(checked) : [];
+    log(JSON.stringify(publicPlan(config, tests), null, 2));
+    if (dry && !values.json) log("Dry run: no key, payment, test inference or listing was created.");
+    return values["test-local"] && !tests.some((test) => test.passed) ? 1 : 0;
   }
 
   const fromEnv = values["secret-out"] === undefined && Boolean(env.STARCAST_NODE_SECRET);
   const key = fromEnv ? readKey(env, "STARCAST_NODE_SECRET") : loadOrCreateSellerKey(secretPath);
+  const wanted = readRecord(config.onboarding ?? {}, "onboarding").seller_address;
+  if (wanted && wanted !== key.address) throw new Error("The seller key does not match the reviewed settlement address.");
   const nodeOptions = readNodeConfig(config, key.secret);
   const keySource = fromEnv ? "STARCAST_NODE_SECRET" : secretPath;
   log(`Seller:  ${key.address} (${key.created ? "new key, saved in" : "key from"} ${keySource})`);
@@ -797,6 +1018,25 @@ export async function runSell(args: string[], options: SellOptions): Promise<num
     log(`Config:  ${configPath}${backup ? ` (the old one is now ${backup})` : ""}`);
   }
 
+  if (values.publish && await reviewStartup(config, nodeOptions)) {
+    log("Restoring seller controls and channels. Each active model needs a local check before listing.");
+    await options.serve({ ...nodeOptions, log, requireState: true, qualifyOnAdmission: true });
+    return 0;
+  }
+  const offered: OfferingSpec[] = [];
+  if (values.publish) {
+    nodeOptions.localTests = await qualifyGenerated(nodeOptions);
+    for (const result of nodeOptions.localTests) log(`Local test: ${JSON.stringify(result)}`);
+    const reports = await checkPlugins(nodeOptions.plugins);
+    for (const report of reports) {
+      if (!report.ok) log(`Check:   the ${report.name} server does not answer`);
+      offered.push(...report.offerings);
+    }
+    if (offered.length === 0) {
+      log("There is nothing to sell. Start the model server, or pass --backend or --model for another one.");
+      return 1;
+    }
+  }
   if (!isMainnet) {
     try {
       await prepareTestnetAccount(key.secret, {
@@ -823,17 +1063,10 @@ export async function runSell(args: string[], options: SellOptions): Promise<num
       ...(values["config-out"] ? [`--config-out ${shellQuote(configPath)}`] : []),
       ...(values["secret-out"] ? [`--secret-out ${shellQuote(secretPath)}`] : []),
     ];
-    log(`Start it with: ${["starcast-node sell", ...custom].join(" ")}`);
+    log(`Start it with: ${["starcast-node sell", ...custom, "--publish", "--confirm-rights"].join(" ")}`);
     return 0;
   }
 
-  const reports = await checkPlugins(nodeOptions.plugins);
-  const offered = reports.flatMap(({ offerings }) => offerings);
-  for (const { name } of reports.filter(({ ok }) => !ok)) log(`Check:   the ${name} server does not answer`);
-  if (offered.length === 0) {
-    log("There is nothing to sell. Start the model server, or pass --backend or --model for another one.");
-    return 1;
-  }
   const directoryUrl = nodeOptions.directoryUrl ?? "none";
   const models = offered.map(({ service_id }) => service_id).join(", ");
   log(

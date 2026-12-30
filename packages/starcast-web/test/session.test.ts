@@ -4,6 +4,10 @@ import assert from "node:assert/strict";
 import { beforeEach, describe, test } from "node:test";
 import { toBase64 } from "../src/lib/bytes.js";
 import { ChannelRecords } from "../src/lib/channel_records.js";
+import { ActivityJournal, exportActivity, exportActivityCsv, hasMatchingSignature } from "../src/lib/activity.js";
+import { reviewReason } from "../src/lib/activity_views.js";
+import { ACTIVITY_PREFIX, ChatHistory } from "../src/lib/chat_history.js";
+import { planTurn } from "../src/lib/turn_budget.js";
 import { DirectoryClient, type DirectoryOffering } from "../src/lib/directory.js";
 import { Ed25519Signer } from "../src/lib/ed25519.js";
 import { E2eeError } from "../src/lib/e2ee.js";
@@ -71,7 +75,7 @@ async function openShop(options?: SellerOptions, stroops?: bigint) {
 }
 
 /** What "Reclaim Channel" does. */
-async function reclaim(channelId: string) {
+async function reclaim(channelId: string, action: "close" | "refund") {
   const sdk = await loadStellarSdk();
   const signer = {
     address: buyer.stellarAddress,
@@ -81,7 +85,8 @@ async function reclaim(channelId: string) {
       return transaction.toXDR();
     },
   };
-  return (await ledger.reclaimChannel(signer, channelId)).status;
+  const { reservedStroops } = (await ledger.getChannel(channelId))!;
+  return (await ledger.reclaimChannel(signer, { channelId, action, reservedStroops })).status;
 }
 
 const account = () => net.ledger.getBuyer(buyer.stellarAddress)!;
@@ -325,7 +330,171 @@ describe("the manifest", () => {
   });
 });
 
+describe("approved sessions", () => {
+  test("a Market requirement remains binding at execution, before a channel can open", async () => {
+    const { target, seller, session } = await openShop();
+    const request = ask("must stay local");
+    const { approval } = planTurn(target, request, null);
+    for (const filter of ["Local", "Verified TEE"] as const) {
+      await assert.rejects(readAll(session.infer(target, request, { approval: { ...approval, filters: [filter] } })),
+        { name: "ReplyError", code: "route_unavailable", message: filter === "Local"
+          ? "Doesn’t match the “Run by seller” filter" : "Hardware verification is unavailable" });
+    }
+    assert.equal(seller.requests.length, 0);
+    assert.equal(account().lockedStroops, 0n);
+  });
+
+  test("a changed processor, lower cap or larger lock fails before the first message", async () => {
+    const { target, seller, session } = await openShop();
+    const request = ask("secret");
+    const { approval, minAdditionalStroops } = planTurn(target, request, null);
+    for (const bad of [{ ...approval, maxTurnStroops: approval.maxTurnStroops - 1n },
+      { ...approval, maxAdditionalLockStroops: minAdditionalStroops - 1n }]) {
+      await assert.rejects(readAll(session.infer(target, request, { approval: bad })), isRefusal("price_changed"));
+    }
+    seller.offered = { ...offering, aliases: [`starcast/hosted/partner/${offering.service_id}`] };
+    await assert.rejects(readAll(session.infer(target, request, { approval })), isRefusal("price_changed"));
+    assert.equal(seller.requests.length, 0);
+    assert.equal(account().lockedStroops, 0n);
+  });
+
+  test("a higher seller minimum cannot silently obtain another approved reserve", async () => {
+    const { target, session, seller } = await openShop();
+    const request = ask("one");
+    const { approval } = planTurn(target, request, null);
+    seller.respond = async () => jsonError(402, {
+      code: "reserve_required", min_reserve_stroops: "1500000", message: "More", retryable: false,
+    });
+    await assert.rejects(readAll(session.infer(target, request, { approval })), isRefusal("reserve_required"));
+    assert.equal(opened().length, 1);
+    assert.equal(account().lockedStroops, 0n);
+  });
+
+  test("separate encrypted evidence for two requests survives reload and the redacted export", async () => {
+    const { target } = await openShop();
+    const key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+    const keys = { get: async () => key, getOrCreate: async () => key };
+    const history = new ChatHistory(storage, keys);
+    const journal = new ActivityJournal(history);
+    await journal.keepProof(true);
+    const session = newSession({ observe: journal.observe });
+    for (const id of ["a", "b"]) {
+      const request = ask(`never exported ${id}`);
+      const quote = planTurn(target, request, session.currentLock(target.sellerPk));
+      assert.equal(quote.approval.maxAdditionalLockStroops, id === "a" ? 500_000n : 0n);
+      await readAll(session.infer(target, request, { approval: quote.approval, threadId: "thread", messageId: id }));
+    }
+    assert.equal(opened().length, 1);
+    for (const name of storage.keys(ACTIVITY_PREFIX)) assert.match(storage.getItem(name)!, /^enc\.chat\.v1\./);
+    const next = new ChatHistory(storage, keys);
+    await next.open();
+    const loaded = new ActivityJournal(next);
+    loaded.reload();
+    const { entries } = loaded.getSnapshot();
+    assert.equal(entries.length, 2);
+    assert.deepEqual(entries.map(e => e.bill!.seq).sort(), ["1", "2"]);
+    assert.equal(entries[0]!.channelId, entries[1]!.channelId);
+    for (const entry of entries) {
+      assert.equal(entry.stage, "authorized");
+      assert.equal(entry.responseChecked, true);
+      assert.equal(await hasMatchingSignature(entry), true);
+      assert.equal(await hasMatchingSignature({ ...entry, receipt: entries.find(e => e !== entry)!.receipt }), false);
+      const bill = entry.bill!;
+      for (const change of [{ turnNusd: "999999" }, { cumulativeStroops: "999999" }, { seq: "999" },
+        { pricing: { ...bill.pricing, input: 999 } }, { usage: { ...bill.usage, output_tokens: 999 } }]) {
+        assert.equal(await hasMatchingSignature({ ...entry, bill: { ...bill, ...change } }), false);
+      }
+    }
+    const exported = exportActivity(entries);
+    assert.doesNotMatch(exported, /never exported|thread|channel|sig|hash|key|address|attachment/i);
+    assert.ok(!exported.includes(target.sellerPk));
+    await loaded.keepProof(false);
+    assert.ok(loaded.getSnapshot().entries.every(e => e.receipt === undefined));
+    await loaded.clear();
+    assert.equal(loaded.getSnapshot().entries.length, 0);
+    assert.equal(opened().length, 1, "clearing history preserves recovery");
+  });
+
+  test("dismissing an older interruption cannot erase another tab’s signed bill or suppress the new alert", async () => {
+    const { session, target } = await openShop();
+    const { receipt } = await readAll(session.infer(target, ask("a private prompt")));
+    const requestId = receipt.request_id, channelId = receipt.channel_id;
+    const journal = new ActivityJournal(storage);
+    const otherTab = new ActivityJournal(storage);
+    assert.equal(journal.getSnapshot().alerts, false);
+    await journal.enableAlerts(true);
+    await journal.keepProof(true);
+    await journal.observe({ stage: "submitted", requestId, channelId, sellerPk: target.sellerPk, threadId: "thread",
+      serviceId: receipt.service_id, processors: "private processors", encrypted: true, startedAt: 100 });
+    const current = () => journal.getSnapshot().entries[0]!;
+    assert.equal(reviewReason(current(), 120_100, "thread"), null);
+    assert.equal(reviewReason(current(), 120_099, null), null);
+    assert.equal(reviewReason(current(), 120_100, null), "Delivery unconfirmed");
+    await journal.observe({ stage: "interrupted", requestId });
+    await journal.observe({ stage: "receiving", requestId });
+    assert.equal(current().stage, "interrupted");
+    otherTab.reload();
+    assert.ok(otherTab.getSnapshot().alerts);
+    await journal.review(requestId, "interrupted");
+    assert.equal(reviewReason(current(), 120_100, null), null);
+    await journal.observe({ stage: "checked", requestId, receipt, responseChecked: false });
+    await journal.observe({ stage: "authorized", requestId });
+    await otherTab.review(requestId, "interrupted");
+    journal.reload();
+    assert.equal(current().stage, "authorized");
+    assert.deepEqual(current().timeline?.map(t => t.stage), ["submitted", "interrupted", "checked", "authorized"]);
+    assert.ok(await hasMatchingSignature(current()));
+    assert.equal(reviewReason(current(), 120_100, null), "Bill received for an incomplete reply");
+    await journal.review(requestId, "authorized");
+    journal.reload();
+    assert.equal(reviewReason(current(), 120_100, null), null);
+    const failed = { channelId, sellerAddress: target.sellerAddress, reason: "private failure", status: "failed" } as const;
+    journal.settled("buyer", [failed, failed]);
+    assert.equal(journal.getSnapshot().settlementIssues.size, 1);
+    journal.resolved(channelId);
+    assert.equal(journal.getSnapshot().settlementIssues.size, 0);
+    journal.settled("buyer", [failed]);
+    await journal.enableAlerts(false);
+    assert.equal(journal.getSnapshot().settlementIssues.size, 0);
+    const csv = exportActivityCsv([current(), { ...current(), serviceId: "=formula,\nprivate" }]);
+    assert.equal(csv.trim().split("\n").length, 3);
+    assert.doesNotMatch(csv, /private|formula|prompt|thread|channel|seller_pk|request_id|sig|hash|receipt|key|address/i);
+    assert.ok(csv.includes(receipt.service_id));
+    assert.ok(!csv.includes(channelId));
+    await journal.clear();
+    assert.deepEqual(storage.keys(ACTIVITY_PREFIX + "reviewed."), []);
+  });
+
+  test("database failure or disabled history never creates a plaintext fallback", async () => {
+    const { target } = await openShop();
+    const broken = async (): Promise<CryptoKey> => { throw new Error("No local key"); };
+    const history = new ChatHistory(storage, { get: broken, getOrCreate: broken });
+    const journal = new ActivityJournal(history);
+    const session = newSession({ observe: journal.observe });
+    await readAll(session.infer(target, ask("do not store")));
+    assert.equal(journal.getSnapshot().saved, false);
+    assert.equal(storage.keys(ACTIVITY_PREFIX).length, 0);
+    history.setEnabled(false);
+    await readAll(session.infer(target, ask("session only")));
+    assert.equal(storage.keys(ACTIVITY_PREFIX).length, 0);
+    assert.equal(journal.getSnapshot().entries.length, 2);
+  });
+});
+
 describe("settling", () => {
+  test("closes only the channel selected and can resume the other after reload", async () => {
+    const { target, session } = await openShop();
+    const other = await targetOf(net.addSeller());
+    const first = await readAll(session.infer(target, ask("one")));
+    const second = await readAll(session.infer(other, ask("two")));
+    assert.equal((await session.settleChannel(first.receipt.channel_id))?.status, "settled");
+    assert.deepEqual(opened().map(r => r.channelIdHex), [second.receipt.channel_id]);
+    assert.equal(await session.settleChannel(first.receipt.channel_id), null);
+    assert.equal(account().activeChannels, 1);
+    const later = newSession({ records: new ChannelRecords(storage) });
+    assert.equal((await later.settleChannel(second.receipt.channel_id))?.status, "settled");
+    assert.equal(account().activeChannels, 0);
+  });
   test("closes the channels of all sellers and returns the rest", async () => {
     const { target, session } = await openShop();
     const other = await targetOf(net.addSeller());
@@ -424,7 +593,7 @@ describe("settling", () => {
         const [result] = results;
         assert.ok(result!.status === "needs_request_close", result!.status);
         assert.equal(result!.channelId, receipt.channel_id);
-        assert.match(result!.reason, /says that it has settled, but the ledger does not show it$/);
+        assert.match(result!.reason, /reported a payment that Stellar hasn’t confirmed$/);
         assert.equal(net.ledger.getChannel(receipt.channel_id)!.status, "active");
         assert.deepEqual(opened().map((r) => r.channelIdHex), [receipt.channel_id]);
       }
@@ -433,9 +602,9 @@ describe("settling", () => {
       // The next chat gets a channel of its own, and the way over the ledger is still open.
       const next = await readAll(session.infer(target, ask("two")));
       assert.notEqual(next.receipt.channel_id, receipt.channel_id);
-      assert.equal(await reclaim(receipt.channel_id), "waiting");
+      assert.equal(await reclaim(receipt.channel_id, "close"), "waiting");
       net.ledger.sequence += 200;
-      assert.equal(await reclaim(receipt.channel_id), "returned");
+      assert.equal(await reclaim(receipt.channel_id, "refund"), "returned");
       const left = await session.settleAll();
       assert.equal(left.find((r) => r.channelId === receipt.channel_id)!.status, "nothing_to_do");
       assert.deepEqual(opened().map((r) => r.channelIdHex), [next.receipt.channel_id]);
@@ -477,6 +646,7 @@ describe("settling", () => {
         latestLedger: () => ledger.latestLedger(),
         getBuyer: (address) => ledger.getBuyer(address),
         isModuleApproved: (address) => ledger.isModuleApproved(address),
+        checkNewLocks: () => ledger.checkNewLocks(),
         getChannelsConfig: () => ledger.getChannelsConfig(),
         async getChannel(id) {
           const channel = await ledger.getChannel(id);
@@ -545,7 +715,7 @@ describe("settling", () => {
           () => {
             net.trouble = (call) => (call.startsWith("/v1/") ? jsonError(500, { code: "x", message: "x" }) : undefined);
           },
-          /^The seller did not settle$/,
+          /^The seller didn’t confirm payment$/,
           /^The directory did not answer$/,
         ],
       ];
@@ -556,11 +726,11 @@ describe("settling", () => {
       }
       // About a day later. The ledger does not return the reserve by itself.
       net.ledger.sequence = net.ledger.getChannel(receipt.channel_id)!.expiryLedger + 1;
-      isReclaimable(await session.settleAll(), /^The seller did not settle$/);
+      isReclaimable(await session.settleAll(), /^The seller didn’t confirm payment$/);
       isReclaimable(await newSession().settleAll(), /^The directory did not answer$/);
 
       net.trouble = () => undefined;
-      assert.equal(await reclaim(receipt.channel_id), "returned");
+      assert.equal(await reclaim(receipt.channel_id, "refund"), "returned");
       assert.equal(account().lockedStroops, 0n);
       assert.deepEqual((await session.settleAll()).map((r) => r.status), ["nothing_to_do"]);
       assert.deepEqual(opened(), []);
@@ -652,7 +822,7 @@ describe("settling", () => {
       }
       assert.deepEqual(answers, [{ isCancelled: true }, { isCancelled: true }], "nobody goes on reading");
       assert.equal(net.ledger.getChannel(slow.receipt.channel_id)!.status, "active");
-      assert.equal(await reclaim(slow.receipt.channel_id), "waiting");
+      assert.equal(await reclaim(slow.receipt.channel_id, "close"), "waiting");
 
       stop();
       assert.deepEqual((await session.settleAll()).map((r) => r.status), ["settled"]);
@@ -754,6 +924,7 @@ describe("settling", () => {
         getChannel: async (id) => afterRead(await ledger.getChannel(id)),
         getBuyer: (address) => ledger.getBuyer(address),
         isModuleApproved: (address) => ledger.isModuleApproved(address),
+        checkNewLocks: () => ledger.checkNewLocks(),
         getChannelsConfig: () => ledger.getChannelsConfig(),
       };
       const [result] = await newSession({ ledger: racing }).settleAll();
@@ -762,9 +933,9 @@ describe("settling", () => {
       assert.equal(result!.status, "needs_request_close");
       assert.deepEqual(opened().map((r) => r.channelIdHex), [result!.channelId]);
       assert.equal(account().lockedStroops, 500_000n);
-      assert.equal(await reclaim(result!.channelId), "waiting");
+      assert.equal(await reclaim(result!.channelId, "close"), "waiting");
       net.ledger.sequence += 200;
-      assert.equal(await reclaim(result!.channelId), "returned");
+      assert.equal(await reclaim(result!.channelId, "refund"), "returned");
       assert.equal(account().lockedStroops, 0n);
     });
 

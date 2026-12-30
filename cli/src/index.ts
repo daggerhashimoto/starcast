@@ -4,10 +4,13 @@
 import { TESTNET_DEFAULTS } from "./shared/config.js";
 import type { ProxyHttpOptions } from "./shared/http.js";
 import { optionText, programCommand, redactSecrets } from "./shared/safe_text.js";
-import { terminalAsk } from "./v2_account.js";
-import { type Flags, V2_HELP, cmdV2Vault, openV2Proxy } from "./v2_cli.js";
+import { V2_TESTNET, terminalAsk } from "./v2_account.js";
+import { type Flags, V2_HELP, buyerCommands, cmdV2Vault, marketDefaults, openV2Proxy } from "./v2_cli.js";
+import { checkGatewayFunding, requirePersonalState, selectGateway } from "./v2_gateway.js";
 import { cmdInit } from "./v2_init.js";
+import { MARKET_HELP, printMarket, runMarket } from "./v2_market_cli.js";
 import { DEFAULT_V2_PORT } from "./v2_proxy.js";
+import { GUIDED_PORT } from "./v2_runtime.js";
 import { SELL_HELP, cmdSell } from "./v2_sell.js";
 
 let colorEnabled = !process.env.NO_COLOR;
@@ -42,6 +45,19 @@ const BOOLEAN_FLAGS = new Set([
   "non-interactive",
   "dry-run",
   "write-only",
+  "publish",
+  "confirm-rights",
+  "test-local",
+  "discover",
+  "tools",
+  "json",
+  "approve",
+  "proof",
+  "consent",
+  "replace",
+  "send",
+  "report",
+  "testnet",
 ]);
 
 function parseArgv(argv: string[]): ParsedArgs {
@@ -96,8 +112,8 @@ function getBoolFlag(flags: Flags, key: string): boolean {
 
 /** Options of the local server. `openV2Proxy` reads those for buying. */
 function parseProxyHttpOptions(flags: Flags): ProxyHttpOptions {
-  const port = Math.trunc(Number(getStringFlag(flags, "port") ?? DEFAULT_V2_PORT));
-  if (!(port >= 0 && port <= 65535)) throw new Error("--port must be between 0 and 65535.");
+  const port = Number(getStringFlag(flags, "port") ?? (flags.has("profile") ? GUIDED_PORT : DEFAULT_V2_PORT));
+  if (!Number.isInteger(port) || !(port >= 0 && port <= 65535)) throw new Error("--port must be between 0 and 65535.");
   const allowedOrigins = [getStringFlag(flags, "cors-origin"), getStringFlag(flags, "allow-origin")]
     .flatMap((urls) => (urls ?? "").split(","))
     .map((origin) => origin.trim().replace(/\/$/, ""))
@@ -123,19 +139,21 @@ ${bold("USAGE")}
 
 ${bold("COMMANDS")}
   init            Set up a buyer in one go: wallet, test money, deposit, and what to point your tools at
-  sell            Sell the model that runs on this machine (Ollama, LM Studio, vLLM, SGLang) or an API
+  sell            Review a seller draft. Publish only after local review with --publish --confirm-rights
   proxy           Run a local OpenAI- and Anthropic-compatible proxy that picks among many sellers
   vault           Deposit, inspect, withdraw and settle the USDC that the proxy pays sellers from
                   (v2-proxy and v2-vault are older names for these two)
+  gateway         Operate an isolated Testnet buyer. Include --state-dir with every gateway command
 
 ${bold("BUYING AND SELLING")} (one deposit for all sellers in a directory, one payment channel for each)
 ${V2_HELP}
+${MARKET_HELP}
 
 ${bold("SECRETS FROM THE ENVIRONMENT")} (flags are visible to other users in the process list)
   STARCAST_WALLET_SECRET, STARCAST_PROXY_API_KEY
 
 ${bold("NETWORK")} (default: Stellar Testnet)
-  --rpc-url <url>           Soroban RPC URL (default: ${TESTNET_DEFAULTS.rpcUrl})
+  --rpc-url <url>           Soroban RPC URL (or set STARCAST_RPC_URL, default ${V2_TESTNET.rpcUrl})
   --token-contract <C...>   Payment token contract (default: Testnet USDC ${TESTNET_DEFAULTS.tokenContractId});
                             set STARCAST_ASSET_CODE and STARCAST_ASSET_ISSUER to match a different token
   --no-color                Print no colors (or set NO_COLOR)
@@ -143,12 +161,12 @@ ${bold("NETWORK")} (default: Stellar Testnet)
 }
 
 async function runUntilSignal(shutdown: () => Promise<void>): Promise<void> {
-  await new Promise<void>((resolve) => {
+  await new Promise<void>((resolve, reject) => {
     const onSignal = () => {
       process.off("SIGINT", onSignal);
       process.off("SIGTERM", onSignal);
       log("\nShutting down Starcast proxy... (Ctrl+C again to quit without settling)");
-      void shutdown().finally(resolve);
+      void shutdown().then(resolve, reject);
     };
     process.on("SIGINT", onSignal);
     process.on("SIGTERM", onSignal);
@@ -168,16 +186,64 @@ async function main(): Promise<number> {
     else printHelp();
     return 0;
   }
-  if (flags.has("require-e2ee") && !["proxy", "v2-proxy"].includes(command)) {
+  const gateway = command === "gateway";
+  if (flags.has("require-e2ee") && !["proxy", "v2-proxy"].includes(command) &&
+      !(gateway && positionals[0] === "start")) {
     // Ignored, it would look as if the request was encrypted.
     throw new Error("This command has no option --require-e2ee. Only proxy can encrypt requests end to end.");
   }
 
+  if (gateway) {
+    const [action, ...rest] = positionals;
+    if (!action || (rest.length && ["init", "start", "fund"].includes(action))) {
+      throw new Error("Check the gateway action and options with starcast --help.");
+    }
+    const buyer = selectGateway(flags, action === "init");
+    flags.delete("state-dir");
+    if (action === "init") {
+      printMarket({ schema: "starcast-gateway-v1", network: "stellar-testnet", buyer: buyer.address, funded: false });
+      return 0;
+    }
+    if (action === "fund") {
+      if (!getStringFlag(flags, "deposit")) throw new Error("Choose an explicit Testnet --deposit amount.");
+      return cmdInit(flags, [], log, { ask: terminalAsk(), gateway: true, program: programCommand() });
+    }
+    if (action === "vault") {
+      const network = marketDefaults(flags);
+      if (!flags.has("directory") && rest[0] !== "close") network.delete("directory");
+      return cmdV2Vault(network, rest, log, true);
+    }
+    if (action === "start") {
+      try {
+        await checkGatewayFunding(buyer);
+      } catch (error) {
+        log(`Check "${buyerCommands(flags, true).vault("status")}" before adding funds or starting the gateway.`);
+        throw error;
+      }
+      const proxy = await openV2Proxy(flags, parseProxyHttpOptions(flags), log, true);
+      await runUntilSignal(proxy.shutdown);
+      return 0;
+    }
+    return runMarket(action, flags, rest, true);
+  }
+  requirePersonalState();
   switch (command) {
+    case "diagnose":
+    case "tools":
+    case "setup":
+    case "run":
+    case "test":
+    case "activity":
+    case "events":
+    case "compare":
+      return runMarket(command, flags, positionals);
     case "init":
       return cmdInit(flags, positionals, log, { ask: terminalAsk(), program: programCommand() });
     case "sell":
-      return cmdSell(flags, positionals, log, { ask: terminalAsk(), program: programCommand() });
+      return cmdSell(flags, positionals, log, {
+        ask: terminalAsk(), program: programCommand(),
+        writeReport: (line) => { process.stdout.write(redactSecrets(line) + "\n"); },
+      });
     case "proxy":
     case "v2-proxy": {
       if (positionals.length > 0) {
@@ -200,7 +266,7 @@ async function main(): Promise<number> {
 }
 
 main().then(
-  (code) => process.exit(code),
+  (code) => { process.exitCode = code; },
   (err: unknown) => {
     const message = redactSecrets(err instanceof Error ? err.message : String(err));
     process.stderr.write(`${styled(31, `Error: ${message}`, process.stderr)}\n`);

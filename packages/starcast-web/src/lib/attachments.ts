@@ -46,7 +46,7 @@ export type PdfReader = (bytes: Uint8Array, name: string, maxChars: number) => P
 
 const IMAGE = /\.(?:png|jpe?g|gif|webp|svg|bmp|ico|avif|hei[cf]|tiff?)$/i;
 const count = (value: number) => value.toLocaleString("en-US");
-const LIMIT = `Files can have ${count(MAX_ATTACHMENT_CHARS)} characters in total`;
+const LIMIT = `Files can contain up to ${count(MAX_ATTACHMENT_CHARS)} characters in total`;
 
 export const totalChars = (files: readonly Attachment[]) => files.reduce((sum, { text }) => sum + text.length, 0);
 
@@ -63,9 +63,9 @@ export async function readAttachment(file: File, room: number, readPdf: PdfReade
   }
   const bytes = new Uint8Array(await file.arrayBuffer());
   const { text, ...about } = isPdf ? await readPdf(bytes, name, MAX_ATTACHMENT_CHARS) : { text: decode(bytes, name) };
-  if (!text.trim()) throw new AttachmentError("empty", `“${name}” has no text in it.`);
+  if (!text.trim()) throw new AttachmentError("empty", `“${name}” contains no text.`);
   if (text.length > room) {
-    const others = room < MAX_ATTACHMENT_CHARS ? `, and ${count(MAX_ATTACHMENT_CHARS - room)} are taken` : "";
+    const others = room < MAX_ATTACHMENT_CHARS ? `, and ${count(MAX_ATTACHMENT_CHARS - room)} are already in use` : "";
     throw new AttachmentError("too_large", `“${name}” has ${count(text.length)} characters. ${LIMIT}${others}.`);
   }
   return { name, kind: isPdf ? "pdf" : "text", text, ...about };

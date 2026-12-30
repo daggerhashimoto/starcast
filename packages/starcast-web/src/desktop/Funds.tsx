@@ -1,5 +1,7 @@
 import { type RefObject, useEffect, useState } from "react";
+import { CopyButton } from "../components/ui.js";
 import { parseAmount } from "../lib/amounts.js";
+import type { Transfer } from "../lib/transfers.js";
 import { errorText } from "../lib/validate.js";
 import { Address } from "./FirstStart.js";
 import { exact } from "./money.js";
@@ -24,17 +26,33 @@ interface PurseProps {
 
 export function Purse({ anchor, money, settling, error, isReady, onRefresh, onAdd, onWithdraw, onClose }: PurseProps) {
   const { balance, held, arriving, kept, hasStuck } = money;
+  const withdrawal = money.unconfirmed.some(item => item.move === "withdraw");
   return (
     <Popover anchor={anchor} label="Balance" className="funds" onClose={onClose}>
       <Facts rows={[
         ["Balance", balance === null ? "–" : `${exact(balance)} USDC`],
         ["Held for open chats", `${exact(held)} USDC`],
         arriving > 0n && ["On its way in", `${exact(arriving)} USDC`],
-        kept > 0n && ["Withdrawn", `${exact(kept)} USDC`],
+        kept > 0n && [withdrawal ? "Kept in wallet" : "Withdrawn", `${exact(kept)} USDC`],
       ]} />
-      {hasStuck ? (
+      {money.unconfirmed.length > 0 ? (
+        <div className="hint" role="status">
+          <p>Automatic deposits are paused until you check the last transfer.</p>
+          <button type="button" className="btn" onClick={withdrawal ? onWithdraw : onAdd}>Review Transfer…</button>
+        </div>
+      ) : money.withdrawalReview ? (
+        <div className="hint" role="status">
+          <p>Automatic deposits are paused. Check how much to leave in your wallet.</p>
+          <button type="button" className="btn" onClick={onWithdraw}>Review Withdrawal…</button>
+        </div>
+      ) : hasStuck && money.depositsPaused ? (
+        <div className="hint" role="status">
+          <p>Check your wallet before adding {exact(arriving)} USDC.</p>
+          <button type="button" className="btn" onClick={onAdd}>Review Deposit…</button>
+        </div>
+      ) : hasStuck ? (
         <div className="hint" role="alert">
-          <p>{exact(arriving)} USDC came in but couldn’t be added. {error && sentence(error)}</p>
+          <p>{exact(arriving)} USDC arrived in your wallet but couldn’t be added to your chat balance. {error && sentence(error)}</p>
           <button type="button" className="btn" onClick={money.retry}>Try Again</button>
         </div>
       ) : error && (
@@ -44,12 +62,76 @@ export function Purse({ anchor, money, settling, error, isReady, onRefresh, onAd
         </div>
       )}
       <SettleResults settling={settling} />
+      <button type="button" className="link channels-link" onClick={() => settling.inspect()}>Manage Channels…</button>
       <div className="pair">
         <button type="button" className="btn" onClick={onAdd}>Add Funds…</button>
-        <button type="button" className="btn" disabled={!isReady || (balance === 0n && kept === 0n)} onClick={onWithdraw}>Withdraw…</button>
+        <button type="button" className="btn" disabled={!withdrawal && (!isReady || (balance === 0n && kept === 0n))} onClick={onWithdraw}>Withdraw…</button>
       </div>
     </Popover>
   );
+}
+
+function TransferRecovery({ money, resolved }: { money: MoneyHook; resolved?: () => void }) {
+  const [review, setReview] = useState("");
+  const [outcome, setOutcome] = useState("");
+  const withdrawal = money.withdrawalReview;
+  const name = (item: Transfer) => item.move === "withdraw" ? "Withdrawal" : "Deposit";
+  const resolve = async (item: Transfer, action: "clear" | "check") => {
+    setReview("");
+    setOutcome("");
+    const status = await money.resolveTransfer(item, action);
+    if (status !== "unknown" && item.move === "withdraw") resolved?.();
+    setOutcome(status === "confirmed" ? `${name(item)} confirmed on Testnet. Check the updated balance.` :
+      status === "failed" ? `${name(item)} failed on Testnet. Check your balance before trying again.` :
+      status === "cleared" ? "Reminder cleared. Clearing it didn’t send or reverse a transaction." :
+      "We can’t confirm this transfer yet. It may have gone through. Check again before retrying.");
+  };
+  return <>
+    {money.unconfirmed.map(item => (
+      <section className="transfer-recovery" key={item.hash} aria-label="Check transaction">
+        <strong>{name(item)} awaiting confirmation</strong>
+        <p>Automatic deposits are paused. Repeating this transfer could move the money twice.</p>
+        {item.temporary && <p className="warn">This reminder disappears when you close the window. Copy the transaction ID now.</p>}
+        <div className="addr">
+          <span className="mono" title={item.hash}>{item.hash}</span>
+          <CopyButton value={item.hash} label="transaction hash" text />
+        </div>
+        {review === item.hash ? <>
+          <p>Only clear this reminder if you’ve checked the transaction elsewhere. Clearing won’t cancel or reverse it.
+            {item.move === "withdraw" && " Clearing won’t move funds back into your chat balance."}</p>
+          <div className="transfer-actions">
+            <button type="button" className="btn" disabled={!!money.checking} onClick={() => void resolve(item, "clear")}>Clear reminder</button>
+            <button type="button" className="link" onClick={() => setReview("")}>Keep reminder</button>
+          </div>
+        </> : <div className="transfer-actions">
+          <button type="button" className="btn" disabled={!!money.checking} onClick={() => void resolve(item, "check")}>
+            {money.checking?.hash === item.hash ? "Checking…" : "Check status"}
+          </button>
+          <button type="button" className="link" disabled={!!money.checking} onClick={() => setReview(item.hash)}>I checked it elsewhere</button>
+        </div>}
+      </section>
+    ))}
+    {outcome && <p className="hint" role="status">{outcome}</p>}
+    {withdrawal && !money.unconfirmed.length && !money.checking && (
+      <section className="transfer-recovery" aria-label="Review withdrawal">
+        <strong>Automatic deposits are paused</strong>
+        <p>Starcast couldn’t check how much to leave in your wallet. Wait for any withdrawals to arrive before resuming.
+          Later payments to this wallet will go into your chat balance.</p>
+        {withdrawal.inAccount === null ? <p>Refreshing your wallet balance…</p> : (
+          <div className="transfer-actions">
+            {withdrawal.inAccount > 0n && <button type="button" className="btn" onClick={() => withdrawal.resume(true)}>
+              Keep {exact(withdrawal.inAccount)} USDC in wallet and resume
+            </button>}
+            <button type="button" className="link" onClick={() => withdrawal.resume(false)}>
+              {money.arriving > 0n ? `Add ${exact(money.arriving)} USDC and resume` : "Resume automatic deposits"}
+            </button>
+          </div>
+        )}
+      </section>
+    )}
+    {money.keptTemporarily && money.kept > 0n &&
+      <p className="hint warn">After a restart, withdrawn funds may move back into your chat balance automatically.</p>}
+  </>;
 }
 
 const WATCH_EVERY_MS = 5_000;
@@ -69,18 +151,39 @@ export function AddFunds({ address, money, faucetUrl, error, onClose }: {
   address: string; money: MoneyHook; faucetUrl: string; error: string | null; onClose: () => void;
 }) {
   const [before] = useState(money.balance ?? 0n);
+  const [finishing, setFinishing] = useState(false);
+  const [failed, setFailed] = useState(false);
   const added = (money.balance ?? 0n) - before;
+  async function finish() {
+    setFinishing(true);
+    try { setFailed(!await money.finishSetup()); }
+    finally { setFinishing(false); }
+  }
   return (
     <Sheet label="Add funds" className="money" onClose={onClose}>
       <h2>Add funds</h2>
-      <p>Send Testnet USDC to this address. It’s added to your balance by itself.</p>
+      <TransferRecovery money={money} />
+      <p>Send Testnet USDC to this address.{!money.unconfirmed.length && !money.depositsPaused && " Starcast adds it to your chat balance automatically."}</p>
       <Address address={address} />
-      <p className="hint" role="status">
-        {money.hasStuck ? `${exact(money.arriving)} USDC came in but couldn’t be added. ${error ? sentence(error) : ""}`
+      {!money.unconfirmed.length && !money.checking && !money.withdrawalReview && money.setupPaused && (
+        <div className="hint" role="status">
+          <p>Finish setup to approve chat payments and add remaining funds. If the first deposit failed, setup may deposit 0.20 Testnet USDC again.</p>
+          {failed && <p className="warn">Setup didn’t finish. Check your wallet balance before continuing.
+            {money.kept > 0n && " Withdrawn funds stay in your wallet. Add 0.20 more Testnet USDC to deposit again."}</p>}
+          <button type="button" className="btn" disabled={finishing} onClick={() => void finish()}>
+            {finishing ? "Finishing setup…" : "Finish setup"}
+          </button>
+        </div>
+      )}
+      {!money.unconfirmed.length && !money.checking && !money.withdrawalReview && !money.setupPaused && <p className="hint" role="status">
+        {money.hasStuck && money.depositsPaused ? "Check the wallet balance before adding these funds again."
+          : money.hasStuck ? `${exact(money.arriving)} USDC arrived in your wallet but couldn’t be added to your chat balance. ${error ? sentence(error) : ""}`
           : money.arriving > 0n ? `Adding ${exact(money.arriving)} USDC…`
           : added > 0n ? `${exact(added)} USDC added.` : "Waiting for USDC…"}
-        {money.hasStuck && <button type="button" className="link" onClick={money.retry}>Try Again</button>}
-      </p>
+        {money.hasStuck && <button type="button" className="link" onClick={money.retry}>
+          {money.depositsPaused ? `Add ${exact(money.arriving)} USDC` : "Try Again"}
+        </button>}
+      </p>}
       <div className="answers">
         <a className="btn big" href={faucetUrl} target="_blank" rel="noreferrer">Open Circle’s Faucet</a>
         <button type="button" className="btn main-btn big" autoFocus onClick={onClose}>Done</button>
@@ -93,30 +196,44 @@ export function Withdraw({ address, money, isPending, error, onShowSecret, onClo
   address: string; money: MoneyHook; isPending: boolean; error: string | null; onShowSecret: () => void; onClose: () => void;
 }) {
   const [text, setText] = useState("");
-  const [state, setState] = useState<"asking" | "moving" | "done" | "failed">("asking");
+  const [state, setState] = useState<"asking" | "review" | "moving" | "done" | "failed">("asking");
   const [problem, setProblem] = useState<string | null>(null);
   const available = money.balance ?? 0n;
+  const waiting = money.unconfirmed.some(item => item.move === "withdraw");
+  const disabled = state === "moving" || isPending || waiting || !!money.checking;
 
-  async function submit() {
+  async function submit(allowTemporary = false) {
+    if (disabled) return;
     try {
       if (parseAmount(text) > available) throw new Error(`You can withdraw up to ${exact(available)} USDC`);
     } catch (err) {
+      setState("asking");
       setProblem(sentence(errorText(err)));
       return;
     }
     setProblem(null);
     setState("moving");
-    setState((await money.withdraw(text)) ? "done" : "failed");
+    const result = await money.withdraw(text, allowTemporary);
+    setState(result === "review" ? "review" : result ? "done" : "failed");
   }
 
   return (
     <Sheet label="Withdraw" className="money" {...(state === "moving" ? {} : { onClose })}>
       <h2>Withdraw</h2>
-      {state === "done" ? (
+      <TransferRecovery money={money} resolved={() => { setText(""); setState("asking"); setProblem(null); }} />
+      {state === "review" ? <>
+        <p className="warn" role="alert">This device couldn’t save the amount to keep in your wallet.
+          After a restart, automatic deposits could move the {exact(parseAmount(text))} USDC back into your chat balance.</p>
+        <div className="answers">
+          <button type="button" className="btn big" autoFocus onClick={() => setState("asking")}>Go Back</button>
+          <button type="button" className="btn big" disabled={disabled} onClick={() => void submit(true)}>Withdraw anyway</button>
+        </div>
+      </> : state === "done" ? (
         <>
-          <p role="status">{exact(parseAmount(text))} USDC left your balance. It’s in your wallet’s own account now, and Starcast won’t spend it.</p>
+          <p role="status">{exact(parseAmount(text))} USDC moved from your chat balance to your wallet.
+            {!money.keptTemporarily && " Starcast won’t spend it."}</p>
           <Address address={address} />
-          <p className="hint">To send it on, open this wallet in another app with its secret key, which is in Settings.</p>
+          <p className="hint">To send these funds elsewhere, open the wallet in a Stellar app you trust. Keep your secret key private.</p>
           <div className="answers">
             <button type="button" className="btn big" onClick={onShowSecret}>Show Secret Key…</button>
             <button type="button" className="btn main-btn big" autoFocus onClick={onClose}>Done</button>
@@ -127,28 +244,28 @@ export function Withdraw({ address, money, isPending, error, onShowSecret, onClo
           event.preventDefault();
           void submit();
         }}>
-          <p>Takes USDC out of your balance into your wallet’s own account. From there you can send it on with any Stellar wallet app.</p>
+          <p>Move USDC from your chat balance to your wallet. You can then send it using a Stellar wallet app.</p>
           <label className="amount">
             <span>Amount</span>
             <input className="in num" inputMode="decimal" autoComplete="off" autoFocus placeholder="0.00" value={text}
-              disabled={state === "moving"} aria-invalid={problem !== null} onChange={(event) => setText(event.target.value)} />
+              disabled={disabled} aria-invalid={problem !== null} onChange={(event) => setText(event.target.value)} />
             <span>USDC</span>
-            <button type="button" className="btn" disabled={state === "moving" || available === 0n} onClick={() => setText(exact(available))}>All</button>
+            <button type="button" className="btn" disabled={disabled || available === 0n} onClick={() => setText(exact(available))}>All</button>
           </label>
-          <p className="hint" role={problem || state === "failed" ? "alert" : undefined}>
-            {problem ?? (state === "failed" ? sentence(error ?? "The withdrawal failed") : `${exact(available)} USDC in your balance.${money.held > 0n ? ` ${exact(money.held)} more is held for open chats.` : ""}`)}
-          </p>
-          {money.kept > 0n && (
-            <p className="hint">{exact(money.kept)} USDC is withdrawn already.
-              <button type="button" className="link" disabled={isPending} onClick={() => {
+          {!waiting && !money.checking && <p className="hint" role={problem || state === "failed" ? "alert" : undefined}>
+            {problem ?? (state === "failed" ? sentence(error ?? "The withdrawal failed") : `${exact(available)} USDC in your balance.${money.held > 0n ? ` ${exact(money.held)} USDC is reserved for open chats.` : ""}`)}
+          </p>}
+          {money.kept > 0n && !money.unconfirmed.length && !money.checking && !money.withdrawalReview && (
+            <p className="hint">{exact(money.kept)} USDC is already in your wallet.
+              <button type="button" className="link" disabled={isPending || money.depositsPaused} onClick={() => {
                 money.returnKept();
                 onClose();
-              }}>Put It Back</button>
+              }}>Add to Chat Balance</button>
             </p>
           )}
           <div className="answers">
             <button type="button" className="btn big" disabled={state === "moving"} onClick={onClose}>Cancel</button>
-            <button type="submit" className="btn main-btn big" disabled={state === "moving" || isPending || text.trim() === ""}>
+            <button type="submit" className="btn main-btn big" disabled={disabled || text.trim() === ""}>
               {state === "moving" ? "Withdrawing…" : "Withdraw"}
             </button>
           </div>

@@ -1,0 +1,9 @@
+{
+  "name": "starcast-local-sdk-fixtures",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@anthropic-ai/sdk": "1.25.0",
+    "openai": "7.82.1"
+  }
+}

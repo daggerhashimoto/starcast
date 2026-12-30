@@ -1,4 +1,4 @@
-import { memo, useEffect, useLayoutEffect, useRef } from "react";
+import { memo, useLayoutEffect, useRef } from "react";
 import { ErrorBoundary } from "../components/ErrorBoundary.js";
 import { amount, plural } from "../components/format.js";
 import { needsPlainText } from "../components/markdownGuard.js";
@@ -57,9 +57,9 @@ const Reply = memo(function Reply({ message, question, onRetry, onReceipt, onRem
   const plain = isPlain ? <PlainText text={text} className="plain-text" /> : <Paragraphs text={text} />;
   const problem = error && replyProblem(error);
   return (
-    <li className="reply" data-role="assistant" data-status={status} aria-busy={isStreaming}>
+    <li className="reply" data-role="assistant" data-turn={message.id} tabIndex={-1} data-status={status} aria-busy={isStreaming}>
       {omittedMessages > 0 && <p className="aside">{plural(omittedMessages, "earlier message")} left out to fit this model.</p>}
-      {!!withheldMessages && <p className="aside">{plural(withheldMessages, "encrypted message")} stayed out. This seller is not encrypted.</p>}
+      {!!withheldMessages && <p className="aside">{plural(withheldMessages, "earlier message")} left out of this reply.</p>}
       {reasoning && <ThinkingBlock text={reasoning} active={isStreaming && !text} tokens={receipt?.usage.reasoning_tokens} />}
       {isStreaming && !text && !reasoning && <p className="aside" role="status">Waiting for {modelName(message.model)}…</p>}
       {text && (
@@ -71,8 +71,8 @@ const Reply = memo(function Reply({ message, question, onRetry, onReceipt, onRem
           )}
         </div>
       )}
-      {status === "stopped" && <p className="aside">Stopped. The seller can still bill what it wrote so far.</p>}
-      {message.finishReason === "length" && <p className="aside">The reply reached its longest length.</p>}
+      {status === "stopped" && <p className="aside">Stopped. The seller can still charge for tokens already generated.</p>}
+      {message.finishReason === "length" && <p className="aside">The reply reached the token limit.</p>}
       {problem && (
         <div className="problem" role="alert">
           <p>{problem.text}</p>
@@ -108,14 +108,15 @@ function useFollowing(chatId: string, count: number) {
   const scroller = useRef<HTMLDivElement>(null);
   const isFollowing = useRef(true);
   const toEnd = () => {
-    const element = scroller.current!;
-    element.scrollTop = element.scrollHeight;
+    // A final resize can arrive after closing the conversation has cleared the ref.
+    const element = scroller.current;
+    if (element) element.scrollTop = element.scrollHeight;
   };
   useLayoutEffect(() => {
     isFollowing.current = true;
     toEnd();
   }, [chatId, count]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const element = scroller.current!;
     const onScroll = () => {
       isFollowing.current = element.scrollHeight - element.scrollTop - element.clientHeight < 40;

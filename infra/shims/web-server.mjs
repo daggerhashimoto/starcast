@@ -173,7 +173,7 @@ server.requestTimeout = 15_000;
 server.keepAliveTimeout = 5_000;
 
 server.listen(PORT, HOST, () => {
-  console.log(`${new Date().toISOString()} starcast-web listening on http://${HOST}:${PORT} serving ${ROOT_DIR}`);
+  console.log(`${new Date().toISOString()} starcast-web listening on http://${HOST}:${server.address().port} serving ${ROOT_DIR}`);
 });
 
 for (const sig of ["SIGINT", "SIGTERM"]) {

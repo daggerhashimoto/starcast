@@ -3,9 +3,9 @@
 import { useCallback, useEffect, useState } from "react";
 import type { V2ChatHook } from "../hooks/useV2Chat.js";
 import type { VaultHook } from "../hooks/useVault.js";
-import { plural } from "../components/format.js";
+import { number } from "../components/format.js";
 import type { SettleResult } from "../lib/session.js";
-import type { ReclaimResult } from "../lib/soroban.js";
+import type { ReclaimIntent, ReclaimResult } from "../lib/soroban.js";
 import { exact } from "./money.js";
 import { services } from "./services.js";
 import { sentence } from "./words.js";
@@ -18,12 +18,13 @@ export interface Settling {
   results: SettleResult[] | null;
   takenBack: Record<string, ReclaimResult>;
   settle: () => Promise<SettleResult[]>;
-  /** Without the seller. The first time asks for it, and a later one gets the money. */
-  takeBack: (channelId: string) => void;
+  /** One reviewed close request or refund, without the seller. */
+  takeBack: (intent: ReclaimIntent) => Promise<ReclaimResult | null>;
+  inspect: (channelId?: string) => void;
 }
 
-export function useSettling(chat: V2ChatHook, vault: VaultHook, isSettingUp: boolean): Settling {
-  const { settleOpenChannels, isSettling, isStreaming } = chat;
+export function useSettling(chat: V2ChatHook, vault: VaultHook, isSettingUp: boolean, inspect: Settling["inspect"]): Settling {
+  const { settleOpenChannels, isSettling, isStreaming, retireChannel } = chat;
   const { reclaimChannel, pending } = vault;
   const [results, setResults] = useState<SettleResult[] | null>(null);
   const [takenBack, setTakenBack] = useState<Record<string, ReclaimResult>>({});
@@ -33,11 +34,12 @@ export function useSettling(chat: V2ChatHook, vault: VaultHook, isSettingUp: boo
     setResults(settled);
     return settled;
   }, [settleOpenChannels]);
-  const takeBack = useCallback((channelId: string) => {
-    void reclaimChannel(channelId).then((result) => {
-      if (result) setTakenBack((all) => ({ ...all, [channelId]: result }));
-    });
-  }, [reclaimChannel]);
+  const takeBack = useCallback(async (intent: ReclaimIntent) => {
+    retireChannel(intent.channelId);
+    const result = await reclaimChannel(intent);
+    if (result) setTakenBack((all) => ({ ...all, [intent.channelId]: result }));
+    return result;
+  }, [retireChannel, reclaimChannel]);
   return {
     isRunning: isSettling,
     isBlocked: isSettling || isStreaming || pending !== null || isSettingUp,
@@ -45,6 +47,7 @@ export function useSettling(chat: V2ChatHook, vault: VaultHook, isSettingUp: boo
     takenBack,
     settle,
     takeBack,
+    inspect,
   };
 }
 
@@ -56,21 +59,28 @@ export function SettleResults({ settling }: { settling: Settling }) {
   const { results, takenBack, isBlocked } = settling;
   if (!results) return null;
   const settled = results.filter((result) => result.status === "settled");
-  const paid = settled.reduce((sum, { spentStroops }) => sum + spentStroops, 0n);
+  const reported = settled.reduce((sum, { spentStroops }) => sum + spentStroops, 0n);
   const open = results.filter(isUnsettled);
   return (
     <div className="results" role="status">
-      {settled.length > 0 && <p className="good">Settled. {exact(paid)} USDC paid.</p>}
-      {settled.length === 0 && open.length === 0 && <p>Nothing was left to settle.</p>}
+      {settled.length > 0 && <>
+        <p className="good">{settled.length === 1 ? `Closed. The seller reports ${exact(reported)} USDC.` :
+          `${settled.length} channels closed. Sellers report ${exact(reported)} USDC in total.`}</p>
+        <p>Check final payments and refunds in Activity.</p>
+      </>}
+      {settled.length === 0 && open.length === 0 && <p>No pending payments on this device. Check Activity for other channels.</p>}
       {open.map((result) => {
         if (result.status === "failed") return <p key={result.channelId}>Couldn’t check a payment. {sentence(result.reason)}</p>;
         const own = takenBack[result.channelId];
+        if (own?.status === "absent") return <p key={result.channelId}>Channel not found. Refresh to check again.</p>;
+        if (own?.status === "closed") return <p key={result.channelId}>Channel already closed. Check the available balance.</p>;
         if (own?.status === "returned") return <p className="good" key={result.channelId}>The money is back in your balance.</p>;
         return (
           <div key={result.channelId}>
-            <p>{own ? `The seller has ${plural(Math.max(1, Math.ceil(own.secondsLeft / 60)), "minute")} left to settle. Take the money back after that.`
-              : `A seller didn’t settle. ${sentence("reason" in result ? result.reason : "")} You can take the money back without it, which takes about 15 minutes.`}</p>
-            <button type="button" className="btn" disabled={isBlocked} onClick={() => settling.takeBack(result.channelId)}>Take It Back</button>
+            <p>{own?.status === "changed" ? "The channel changed. Check the reserved amount again." :
+              own ? `Check the channel at ledger ${number(own.unlockLedger)}. If it’s still open, you can confirm the refund.`
+              : `A seller hasn’t collected payment. ${sentence("reason" in result ? result.reason : "")} You can request a close without the seller.`}</p>
+            <button type="button" className="btn" disabled={isBlocked} onClick={() => settling.inspect(result.channelId)}>Review Channel…</button>
           </div>
         );
       })}
@@ -87,8 +97,10 @@ export function useHeldBy(seller: string | null, buyer: string | null, lockedStr
     if (!seller || !buyer) return;
     const { records, ledger } = services();
     const own = lockedStroops === 0n ? [] : records.list(buyer).filter(({ sellerAddress }) => sellerAddress === seller);
+    if (lockedStroops && own.length === 0) return;
     Promise.all(own.map(({ channelIdHex }) => ledger.getChannel(channelIdHex))).then(
       (channels) => {
+        if (channels.some(channel => !channel || channel.buyer !== buyer || channel.seller !== seller)) return;
         const open = channels.filter((channel) => channel !== null && channel.status !== "closed");
         if (!isOver) setHeld(open.reduce((sum, channel) => sum + channel!.reservedStroops, 0n));
       },

@@ -2,6 +2,36 @@
 
 import { performance } from "node:perf_hooks";
 
+/** Aggregate public alerts only. Never publish an outstanding authorization or a probe identity. */
+export interface LedgerSignals {
+  stale: boolean;
+  lag_ledgers: number;
+  missing_ranges: number;
+  unknown_events: number;
+  mismatch: number;
+  unresolved_holds: number;
+  late_closes: number;
+  oldest_overdue_ledgers: number;
+  min_ttl_ledgers: number | null;
+  missing_ttl: number;
+  recovery_seconds: number;
+}
+
+export function ledgerAlerts(signals: LedgerSignals): string[] {
+  const alerts: string[] = [];
+  if (signals.stale || signals.lag_ledgers > 0) alerts.push("ledger_lag");
+  if (signals.missing_ranges > 0) alerts.push("history_gap");
+  if (signals.unknown_events > 0) alerts.push("unknown_event");
+  if (signals.mismatch > 0) alerts.push("state_mismatch");
+  if (signals.unresolved_holds > 0) alerts.push("unresolved_hold");
+  if (signals.late_closes > 0) alerts.push("late_close");
+  if (signals.missing_ttl > 0 || signals.min_ttl_ledgers === null) alerts.push("ttl_unknown");
+  // One day of ledgers at the five-second reference cadence. No automatic extension transaction.
+  if (signals.min_ttl_ledgers !== null && signals.min_ttl_ledgers <= 17_280) alerts.push("expiry_near");
+  if (signals.recovery_seconds >= 600) alerts.push("recovery_delayed");
+  return alerts;
+}
+
 const MIN_STALL_SEC = 300;
 const MAX_CHECK_INTERVAL_MS = 30_000;
 

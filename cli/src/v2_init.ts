@@ -1,7 +1,7 @@
 /** `starcast init`: from nothing to a funded buyer and the commands that point a coding tool at it. */
 
 import { Keypair } from "@stellar/stellar-sdk";
-import { formatUsdc, formatUsdcUnits } from "./shared/config.js";
+import { formatUsdc, formatUsdcUnits, isMarketNetwork } from "./shared/config.js";
 import { readSavedWalletSecret, savedWalletPath } from "./shared/state.js";
 import {
   type Ask,
@@ -19,6 +19,7 @@ import {
   amount,
   buildClient,
   buildSettlement,
+  buyerCommands,
   checkFlags,
   cmdV2Vault,
   isOn,
@@ -28,8 +29,10 @@ import {
 import { shellQuote } from "./shared/safe_text.js";
 import { type SellerCandidate, classifyHost } from "./v2_protocol.js";
 import { DirectoryDiscoveryAdapter } from "./v2_router.js";
+import { loadSelection } from "./v2_market.js";
+import { GUIDED_PORT } from "./v2_runtime.js";
 import type { SettlementChain } from "./v2_settlement.js";
-import { readOneOf, readRecord } from "./v2_wire.js";
+import { readInteger, readOneOf, readRecord } from "./v2_wire.js";
 
 type Log = (line?: string) => void;
 
@@ -40,12 +43,11 @@ export interface InitOptions {
   waitMs?: number;
   /** How this program is started, for the commands that are printed. Default: `starcast`. */
   program?: string;
+  gateway?: boolean;
 }
 
 export const CHAINS = ["stellar-testnet", "stellar-mainnet"] as const satisfies readonly SettlementChain[];
-const INIT_FLAGS = [...NETWORK_FLAGS, "chain", "directory", "deposit", "non-interactive"];
-/** Named in every command that is printed, so it need not be the proxy's own default. */
-const PROXY_PORT = 8787;
+const INIT_FLAGS = [...NETWORK_FLAGS, "chain", "directory", "deposit", "non-interactive", "port", "profile"];
 /** What is deposited without being asked for. Only ever test money. */
 const AUTO_DEPOSIT_UNITS = 50_000_000n;
 const DIRECTORY_TIMEOUT_MS = 15_000;
@@ -172,6 +174,7 @@ interface Setup {
  */
 async function setUpPayment({ flags, wallet, directoryUrl, isDirectoryReady, options, log }: Setup): Promise<boolean> {
   const { program = "starcast" } = options;
+  const commands = buyerCommands(flags, options.gateway, program);
   const client = buildClient(flags);
   const settlement = buildSettlement(flags, wallet.keypair, client);
   const accountOptions = {
@@ -183,7 +186,9 @@ async function setUpPayment({ flags, wallet, directoryUrl, isDirectoryReady, opt
 
   const vault = async (...args: string[]) => {
     const vaultFlags: Flags = new Map([...flags].filter(([name]) => NETWORK_FLAGS.includes(name)));
-    if ((await cmdV2Vault(vaultFlags, args, log)) !== 0) throw new Error(`"vault ${args[0]}" did not finish`);
+    if ((await cmdV2Vault(vaultFlags, args, log, options.gateway, program)) !== 0) {
+      throw new Error(`"vault ${args[0]}" did not finish`);
+    }
   };
   const wanted = text(flags, "deposit");
   const account = wanted === undefined ? await settlement.getBuyerAccount() : null;
@@ -210,14 +215,14 @@ async function setUpPayment({ flags, wallet, directoryUrl, isDirectoryReady, opt
   }
   log(`USDC:     ${formatUsdc(usdc)} in the wallet`);
   if (!isDirectoryReady) {
-    log(`Deposit:  none made, because the directory is not ready. "${program} init --deposit <usdc>" makes one.`);
+    log(`Deposit:  none made, because the directory is not ready. "${commands.vault("deposit <usdc>")}" makes one.`);
     return true;
   }
   const suggested = formatUsdcUnits(usdc < AUTO_DEPOSIT_UNITS ? usdc : AUTO_DEPOSIT_UNITS);
   const question = "Deposit how much USDC to pay sellers from (0 for none)?";
   const answer = options.ask ? await options.ask(question, suggested) : suggested;
   if (/^0*(\.0*)?$/.test(answer)) {
-    log(`Deposit:  none. "${program} init --deposit <usdc>" makes one.`);
+    log(`Deposit:  none. "${commands.vault("deposit <usdc>")}" makes one.`);
     return true;
   }
   await vault("deposit", answer);
@@ -225,34 +230,47 @@ async function setUpPayment({ flags, wallet, directoryUrl, isDirectoryReady, opt
 }
 
 function logCommands(program: string, flags: Flags, wallet: Wallet, directoryUrl: string, log: Log): void {
-  const options = ["channels-contract", "deposits-contract", "rpc-url", "token-contract"].flatMap((name) => {
-    const value = text(flags, name);
-    return value ? [`--${name}`, shellQuote(value)] : [];
-  });
-  const origin = `http://127.0.0.1:${PROXY_PORT}`;
+  const commands = buyerCommands(flags, false, program);
+  const port = Number(text(flags, "port") ?? GUIDED_PORT);
+  const origin = `http://127.0.0.1:${port}`;
+  const args = `--directory ${shellQuote(directoryUrl)} --require-e2ee --port ${port}`;
   log();
   if (wallet.isPassed) {
     log("--wallet is not saved. Set STARCAST_WALLET_SECRET to the same key before you start the proxy.");
   }
-  log("Start the encrypted proxy and leave it running:");
-  log(
-    `  ${program} proxy --directory ${shellQuote(directoryUrl)} --require-e2ee --port ${PROXY_PORT} ${options.join(" ")}`,
-  );
-  log("Then, in another terminal:");
-  log("  Claude Code");
-  log(`    ANTHROPIC_BASE_URL=${origin} ANTHROPIC_AUTH_TOKEN=local claude`);
-  log("  Cursor, Codex and the OpenAI SDKs");
-  log(`    OPENAI_BASE_URL=${origin}/v1 OPENAI_API_KEY=local`);
+  const profile = text(flags, "profile");
+  if (!profile) {
+    log("Legacy compatibility only. This start has no scoped budget or seller pin.");
+    log(`  ${commands.proxy(args)}`);
+    log("With that legacy proxy, local is a placeholder and does not protect the listener.");
+    log("  Claude Code");
+    log(`    ANTHROPIC_BASE_URL=${origin} ANTHROPIC_AUTH_TOKEN=local claude`);
+    log("  Cursor, Codex and the OpenAI SDKs");
+    log(`    OPENAI_BASE_URL=${origin}/v1 OPENAI_API_KEY=local`);
+  }
+  const file = profile ?? "./starcast-selection.json";
+  log(profile ? "Start the encrypted proxy for this profile and leave it running." :
+    "For a scoped budget and approved sellers, export starcast-selection.json and use this alternate start.");
+  log(`  ${commands.proxy(`--profile ${shellQuote(file)} ${args}`)}`);
+  log(`  ${commands.diagnose(port, file)}`);
+  log("Add --client to check your tool. Use tools preview, tools issue and setup for that profile. A placeholder key cannot spend.");
 }
 
 export async function cmdInit(given: Flags, positionals: string[], log: Log, options: InitOptions = {}): Promise<number> {
   checkFlags(given, INIT_FLAGS, "init");
+  if (given.has("port")) readInteger(Number(text(given, "port")), "--port", 1, 65535);
   if (positionals.length > 0) {
     // Not repeated, as people paste their secret key by mistake.
     throw new Error('Unexpected argument. "starcast init" takes only options, which start with "--".');
   }
   const chain = readOneOf(text(given, "chain") ?? "stellar-testnet", "--chain", CHAINS);
   const isTestnet = chain === "stellar-testnet";
+  if (given.has("profile")) {
+    if (!isTestnet || options.gateway) throw new Error("Use --profile with a personal Testnet buyer.");
+    if (loadSelection(text(given, "profile") ?? "").expires_at_unix <= Date.now() / 1000) {
+      throw new Error("The selection expired. Export a fresh profile.");
+    }
+  }
   const ask = isOn(given, "non-interactive") ? null : options.ask;
   const deposit = text(given, "deposit");
   if (deposit !== undefined) {
@@ -271,7 +289,11 @@ export async function cmdInit(given: Flags, positionals: string[], log: Log, opt
     (channels ? undefined : V2_TESTNET.depositsContractId);
   if (deposits) flags.set("deposits-contract", deposits);
   // Throws if one of them is wrong, before a wallet is made and before the commands at the end repeat it.
-  buildSettlement(flags, Keypair.random(), buildClient(flags));
+  const client = buildClient(flags);
+  if ((given.has("profile") || options.gateway) && !isMarketNetwork(client.config)) {
+    throw new Error("Market profiles and gateways require Circle USDC on Stellar Testnet.");
+  }
+  buildSettlement(flags, Keypair.random(), client);
 
   const wallet = openWallet(given, chain);
   log(`Wallet:   ${wallet.keypair.publicKey()} (${wallet.source})`);
@@ -283,6 +305,7 @@ export async function cmdInit(given: Flags, positionals: string[], log: Log, opt
   }
 
   const { program = "starcast" } = options;
+  const status = buyerCommands(flags, options.gateway, program).vault("status");
   let exitCode = 0;
   try {
     const setup = { flags, wallet, directoryUrl, isDirectoryReady, options: { ...options, ask }, log };
@@ -293,10 +316,12 @@ export async function cmdInit(given: Flags, positionals: string[], log: Log, opt
       // The commands below are still what was asked for.
       log("          Run this command again later. What is done already is not done twice.");
     } else {
-      log(`          "${program} vault status" shows whether the deposit was made. Look before you repeat it.`);
+      log(`          "${status}" shows whether the deposit was made. Look before you repeat it.`);
       exitCode = 1;
     }
   }
-  logCommands(program, flags, wallet, directoryUrl, log);
+  if (options.gateway) {
+    if (exitCode === 0) log(`Check "${status}" before running gateway start with your selected profile.`);
+  } else logCommands(program, flags, wallet, directoryUrl, log);
   return exitCode;
 }

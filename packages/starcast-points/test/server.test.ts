@@ -406,7 +406,11 @@ test("starcast-points does not start on the data of another network or contract"
   const rpcUrl = await serveRpc(t, { oldestLedger: 1, latestLedger: 9_000, latestCloseUnix: now, events: [], calls: [] });
   const page = { events: [channel(wallet("alice"), HONEST, { ledgerClosedAtUnix: now - 1_000 })], cursor: "1", caughtUp: true };
   const used = tempDir(t);
-  new PointsStore(used).commitPage(contract("other"), { ...page, indexedThroughUnix: now - 900, historyStartUnix: 0 });
+  const wrongNetwork = tempDir(t);
+  // Concurrent CLI starts must not contend for the same exclusive state owner in a diagnostic test.
+  for (const dir of [used, wrongNetwork]) {
+    new PointsStore(dir).commitPage(contract("other"), { ...page, indexedThroughUnix: now - 900, historyStartUnix: 0 });
+  }
   const legacy = tempDir(t);
   new PointsStore(legacy).commitPage("any", { ...page, indexedThroughUnix: now - 900, historyStartUnix: 0 });
   const cursor = { cursor: "1", indexed_through_unix: now - 900, history_start_unix: 0 };
@@ -417,7 +421,7 @@ test("starcast-points does not start on the data of another network or contract"
   const mainnet = ["--network-passphrase", "Public Global Stellar Network ; September 2015"];
   const runs = [
     [["--data-dir", used], /holds settlements of the channels contract C/],
-    [["--data-dir", used, ...mainnet, "--usdc-asset", `USDC:${wallet("issuer")}`], /for the network "Test SDF Network/],
+    [["--data-dir", wrongNetwork, ...mainnet, "--usdc-asset", `USDC:${wallet("issuer")}`], /for the network "Test SDF Network/],
     [["--data-dir", legacy], /did not make/],
   ] as const;
   await Promise.all(

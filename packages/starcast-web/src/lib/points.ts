@@ -36,9 +36,11 @@ export interface PointsEpoch {
   status: string;
   historyComplete: boolean;
   auditHash: string | null;
-  channels: number;
-  buyers: number;
-  sellers: number;
+  /** The index can return a week before it publishes the counts. */
+  channels: number | null;
+  excludedChannels: number | null;
+  buyers: number | null;
+  sellers: number | null;
   /** Null before the epoch was first computed. */
   sellerPoints: number | null;
   buyerPoints: number | null;
@@ -125,9 +127,10 @@ export class PointsClient {
         status: readString(epoch.status, "epoch.status", 32),
         historyComplete: readBoolean(epoch.history_complete, "epoch.history_complete"),
         auditHash: optional(epoch.audit_hash, (v) => readString(v, "epoch.audit_hash", 128)) ?? null,
-        channels: count("channels") ?? 0,
-        buyers: count("buyers") ?? 0,
-        sellers: count("sellers") ?? 0,
+        channels: count("channels") ?? null,
+        excludedChannels: count("excluded_channels") ?? null,
+        buyers: count("buyers") ?? null,
+        sellers: count("sellers") ?? null,
         sellerPoints: count("seller_points") ?? null,
         buyerPoints: count("buyer_points") ?? null,
       };
@@ -136,9 +139,12 @@ export class PointsClient {
 
   async getLeaderboard(epochId: string, role: PointsRole, limit = 50, signal?: AbortSignal): Promise<Leaderboard> {
     const raw = await this.#get(`/v1/epochs/${readEpochId(epochId)}/leaderboard?role=${role}&limit=${limit}`, signal);
+    if (raw.epoch_id !== epochId || readOneOf(raw.role, "leaderboard.role", ROLES) !== role) {
+      throw new ValidationError("Rankings don’t match the selected week or role.");
+    }
     return {
       epochId,
-      role: readOneOf(raw.role, "leaderboard.role", ROLES),
+      role,
       status: readString(raw.status, "leaderboard.status", 32),
       total: readInteger(raw.total, "leaderboard.total"),
       entries: readArray(raw.entries, "leaderboard.entries", 10_000).map((value) => {
@@ -157,7 +163,7 @@ export class PointsClient {
   }
 
   async getAccount(address: string, signal?: AbortSignal): Promise<AccountPoints> {
-    if (!isAccount(address)) throw new ValidationError("Enter a Stellar account address (G...)");
+    if (!isAccount(address)) throw new ValidationError("Enter a Stellar address starting with G.");
     const raw = await this.#get(`/v1/accounts/${address}/points`, signal);
     const cumulative = readRecord(raw.cumulative, "cumulative");
     const provisional = readRecord(raw.provisional, "provisional");
@@ -196,7 +202,7 @@ export class PointsClient {
 
 function readEpochId(value: unknown): string {
   if (typeof value !== "string" || !EPOCH_ID.test(value)) {
-    throw new ValidationError("An epoch is named like 2026-W52");
+    throw new ValidationError("Enter a week in the format 2026-W52.");
   }
   return value;
 }

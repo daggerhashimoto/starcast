@@ -73,7 +73,7 @@ export const Sidebar = memo(function Sidebar(props: SidebarProps) {
       <button ref={purse} type="button" className="purse" aria-haspopup="dialog" aria-expanded={props.isPurseOpen} onClick={props.onPurse}>
         <Ic name="wallet" />
         <b className="num">{balance ?? "–"} USDC</b>
-        {hasTrouble ? <span className="warn">Needs a look</span> : <span className="muted">Testnet</span>}
+        {hasTrouble ? <span className="warn">Needs attention</span> : <span className="muted">Testnet</span>}
       </button>
     </aside>
   );

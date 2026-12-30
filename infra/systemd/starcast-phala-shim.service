@@ -11,6 +11,9 @@ Environment=SHIM_MODEL_ID=qwen/qwen4-35b-a3b
 Environment=SHIM_MAX_MODEL_LEN=262144
 Environment=SHIM_MAX_DAILY_REQUESTS=250
 Environment=SHIM_MAX_DAILY_USD=0.25
+Environment=SHIM_STATE_DIR=/var/lib/starcast-phala-shim
+ExecStartPre=/usr/bin/test -s ${SHIM_STATE_DIR}/initialized
+ExecStartPre=/usr/bin/test -s ${SHIM_STATE_DIR}/costs.ndjson
 ExecStart=/opt/starcast-directory/node22/bin/node /opt/starcast-directory/phala-shim.mjs
 Restart=always
 RestartSec=2

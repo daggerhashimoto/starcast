@@ -1,0 +1,30 @@
+[Unit]
+Description=Starcast customer gateway on Stellar Testnet
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=starcast-gateway
+Group=starcast-gateway
+StateDirectory=starcast-gateway
+StateDirectoryMode=0700
+WorkingDirectory=%S/starcast-gateway
+UMask=0077
+ExecStart=starcast gateway start --state-dir ./buyer --profile ./starcast-selection.json --host 127.0.0.1 --port 8787 --require-e2ee --secrets block --evidence encrypted
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=90s
+KillSignal=SIGTERM
+# Let the CLI keep its channel lock helper alive while requests drain.
+KillMode=mixed
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

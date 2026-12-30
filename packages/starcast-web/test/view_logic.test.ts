@@ -10,7 +10,7 @@ import { describeEffect, explainReason, groupFlags } from "../src/components/eli
 import {
   averagePrice, compareCosts, diversityMultiplier, GPU_PRESETS, projectSeller, REFERENCES, WORKLOADS, workloadUsage, workloadUsd,
 } from "../src/components/estimates.js";
-import { axisTicks, fleetStats, isTee, median } from "../src/components/fleet.js";
+import { axisTicks, fleetStats, hasTeeLink, median } from "../src/components/fleet.js";
 import { fuzzyScore } from "../src/components/fuzzy.js";
 import { DirectoryClient, type DirectoryOffering } from "../src/lib/directory.js";
 import { turnNanodollars } from "../src/lib/metering.js";
@@ -111,10 +111,10 @@ describe("the fleet", () => {
       { hardware_hint: { gpu: "NVIDIA H100 TEE", vram_gb: 80 } },
       { verification_tier: "tee_e2ee", tee_attestation_url: "https://example.com/report" },
     );
-    assert.deepEqual(items.map(isTee), [false, true]);
+    assert.deepEqual(items.map(hasTeeLink), [false, true]);
     const stats = fleetStats(items);
-    assert.deepEqual([stats.sellers, stats.models, stats.encrypted, stats.tee, stats.throughput], [2, 2, 2, 1, 111]);
-    assert.deepEqual([fleetStats([]).throughput, fleetStats([]).medianTtft], [null, null]);
+    assert.deepEqual([stats.sellers, stats.models, stats.listings, stats.encrypted, stats.linked, stats.medianSpeed], [2, 1, 2, 2, 1, 55.5]);
+    assert.deepEqual([fleetStats([]).medianSpeed, fleetStats([]).medianTtft], [null, null]);
   });
 
   test("finds medians and round axis steps", () => {
@@ -143,7 +143,7 @@ describe("reasons of the points service", () => {
       const { label, detail } = explainReason(code);
       assert.ok(!label.includes("_") && label !== explainReason(`x_${code}`).label && detail !== generic.detail, code);
     }
-    assert.equal(explainReason("micro_channel_spam").label, "Micro-channel filter");
+    assert.equal(explainReason("micro_channel_spam").label, "Below the minimum");
     assert.equal(explainReason("constructor").label, "Constructor");
     assert.equal(explainReason("").label, "Other rule");
   });
@@ -160,10 +160,10 @@ describe("reasons of the points service", () => {
     const forfeit = { role: "seller", reason: "quality_below_minimum", effect: "forfeited", channels: null };
     const excluded = { role: "seller", reason: "micro_channel_spam", effect: "excluded", channels: 1 };
     assert.deepEqual(groupFlags([forfeit, forfeit, excluded]), [forfeit, excluded]);
-    assert.equal(describeEffect(forfeit), "Epoch forfeited");
+    assert.equal(describeEffect(forfeit), "No points this week");
     assert.equal(describeEffect(excluded), "1 channel not counted");
-    assert.equal(describeEffect({ effect: "excluded", channels: null }), "Whole epoch not counted");
-    assert.match(explainReason("some_new_rule", "forfeited").detail, /earns nothing for this epoch/);
+    assert.equal(describeEffect({ effect: "excluded", channels: null }), "Entire week excluded");
+    assert.match(explainReason("some_new_rule", "forfeited").detail, /lost this week’s points/);
   });
 });
 
@@ -186,15 +186,27 @@ describe("times", () => {
 });
 
 describe("commands to paste", () => {
-  test("only build Starcast from its repository", () => {
-    const { BUILD_CLI, BUILD_SELLER, claudeCode, codex, curl, INIT_WALLET, sdkSnippet, SELL, START_PROXY } = commands;
-    const snippets = (["OpenAI SDK", "Anthropic SDK"] as const).flatMap(tool =>
-      (["TypeScript", "Python"] as const).map(language => sdkSnippet(tool, language, "a/b")));
-    const all = [BUILD_CLI, INIT_WALLET, START_PROXY, BUILD_SELLER, SELL, claudeCode("a/b"), codex("a/b"), curl("a/b"), ...snippets];
-    for (const command of all) assert.ok(!command.includes("npx"), command);
-    for (const build of [BUILD_CLI, BUILD_SELLER]) assert.ok(build.startsWith("git clone https://github.com/kimbotai1337/starcast.git && "));
-    for (const snippet of all.slice(5)) assert.ok(snippet.includes("a/b") && snippet.includes("http://127.0.0.1:8787"), snippet);
-    assert.ok(START_PROXY.includes("--require-e2ee"));
+  test("use one port, scoped files, matching SDK limits and an encrypted local proxy", () => {
+    const { BUILD_CLI, commandsFor, sdkSnippet, START_PROXY } = commands;
+    assert.match(BUILD_CLI, /node cli\/scripts\/installer\.mjs from-source "\$HOME\/starcast-/);
+    assert.doesNotMatch([BUILD_CLI, commands.ACTIVATE_CLI, commands.UNINSTALL].join(" "), /--global|sudo/);
+    assert.match(START_PROXY, /--profile \.\/starcast-selection.json --port 8787 --require-e2ee --evidence encrypted/);
+    for (const client of ["openai", "anthropic", "claude-code", "codex", "cursor", "curl"] as const) {
+      const commands = commandsFor(client);
+      for (const command of Object.values(commands)) {
+        assert.ok(command.includes("--client " + client) && command.includes("--port 8787"), command);
+        assert.doesNotMatch(command, /--approve|--send|npx|Bearer/);
+      }
+      assert.match(commands.setup, /--key-file \.\/agent.key/);
+      if (client !== "openai" && client !== "anthropic") continue;
+      for (const language of ["TypeScript", "Python"] as const) {
+        const snippet = sdkSnippet(client, language, "a/b", 65);
+        assert.ok(snippet.includes("a/b") && snippet.includes("http://127.0.0.1:8787"), snippet);
+        assert.ok(snippet.includes("agent.key") && snippet.includes("65"));
+        assert.doesNotMatch(snippet, /"local"|process\.env/);
+        assert.throws(() => sdkSnippet(client, language, "a/b' + code", 65), /Invalid profile/);
+      }
+    }
   });
 
   test("never contain a model name that could break out of its quotes", async () => {

@@ -727,6 +727,8 @@ export class MockDirectory {
   readonly sellers: MockSeller[] = [];
   /** Changes an entry on its way to the buyer, as a dishonest directory would. */
   tamper: (entry: Record<string, unknown>) => Record<string, unknown> = (entry) => entry;
+  /** Pause a discovery refresh to exercise a policy change while a turn is waiting. */
+  beforeListings?: () => Promise<void>;
   queries: string[] = [];
   isDown = false;
   chain = "stellar-testnet";
@@ -760,6 +762,7 @@ export class MockDirectory {
     }
     if (url.pathname === "/v1/offerings") {
       this.queries.push(url.search);
+      if (this.beforeListings) await this.beforeListings();
       const model = url.searchParams.get("model")?.toLowerCase();
       const offerings = this.sellers
         .filter(({ offering }) => !model || [offering.service_id, ...offering.aliases].some((id) => id.toLowerCase() === model))

@@ -8,6 +8,7 @@ import {
   readJsonStream,
 } from "@starcast/protocol";
 import { PluginError } from "../plugin.js";
+import type { ExpenseContext } from "./provider_budget.js";
 
 const USER_AGENT = "starcast-node/0.1";
 const STATUS_TIMEOUT_MS = 5_000;
@@ -22,6 +23,13 @@ export interface UpstreamConfig {
   allowLocal: boolean;
   authHeader?: "bearer" | "x-api-key";
   headers?: Record<string, string>;
+  /** Observe a single request's billing metadata before the protocol adapter normalizes it. */
+  onResponse?: (status: number, headers: Headers) => void;
+  onEvent?: (event: JsonRecord) => void;
+  /** Some providers report a billing failure after the terminal API event. */
+  terminalEvent?: (event: JsonRecord) => boolean;
+  omitErrorDetails?: boolean;
+  localExpenses?: boolean;
 }
 
 export class Upstream {
@@ -29,8 +37,11 @@ export class Upstream {
   readonly #headers: Record<string, string>;
   readonly #secret: string | null = null;
 
-  constructor(config: UpstreamConfig) {
+  constructor(private readonly config: UpstreamConfig) {
     this.baseUrl = readBaseUrl(config.baseUrl, "base_url", { allowLocal: config.allowLocal });
+    if (config.localExpenses && !["127.0.0.1", "[::1]"].includes(new URL(this.baseUrl).hostname)) {
+      throw new Error("local_expenses requires a numeric loopback address");
+    }
     this.#headers = { "user-agent": USER_AGENT, ...config.headers };
     if (config.apiKeyEnv) {
       const key = process.env[config.apiKeyEnv]?.trim();
@@ -39,6 +50,16 @@ export class Upstream {
       if (config.authHeader === "x-api-key") this.#headers["x-api-key"] = key;
       else this.#headers.authorization = `Bearer ${key}`;
     }
+  }
+
+  /** Per-request metadata for an expressly configured local budget shim. Never sent to hosted APIs. */
+  forAttempt(context?: ExpenseContext): Upstream {
+    if (!this.config.localExpenses || !context) return this;
+    return new Upstream({ ...this.config, headers: {
+      ...this.config.headers,
+      ...(context.channelId ? { "x-starcast-channel-id": context.channelId } : {}),
+      ...(context.source === "local_test" ? { "x-starcast-local-test": "1" } : {}),
+    } });
   }
 
   /** Reads a status page. `path` may start with `/` to leave the base URL's own path. */
@@ -72,13 +93,28 @@ export class Upstream {
       signal.throwIfAborted();
       throw this.#connectionError(err);
     }
-    if (!response.ok) throw this.#statusError(response.status, await response.text().catch(() => ""));
+    this.config.onResponse?.(response.status, response.headers);
+    if (!response.ok) {
+      if (this.config.omitErrorDetails) {
+        await response.body?.cancel().catch(() => {});
+        throw this.#statusError(response.status, "");
+      }
+      throw this.#statusError(response.status, await response.text().catch(() => ""));
+    }
     if (!response.body) throw new PluginError("The model server sent an empty reply", true);
     const contentType = response.headers.get("content-type") ?? SSE_CONTENT_TYPE;
     try {
+      let terminal: JsonRecord | undefined;
       for await (const event of readJsonStream(decodeUtf8(response.body), contentType, "[DONE]")) {
+        if (terminal) throw new PluginError("Unexpected data after terminal event", false);
+        this.config.onEvent?.(event as JsonRecord);
+        if (this.config.terminalEvent?.(event as JsonRecord)) {
+          terminal = event as JsonRecord;
+          continue;
+        }
         yield event as JsonRecord;
       }
+      if (terminal) yield terminal;
     } catch (err) {
       signal.throwIfAborted();
       throw err instanceof PluginError ? err : this.#connectionError(err);
@@ -112,6 +148,7 @@ export class Upstream {
   }
 
   #clean(text: string): string {
+    if (this.config.omitErrorDetails) return "";
     const unkeyed = this.#secret ? text.replaceAll(this.#secret, "[redacted]") : text;
     return unkeyed
       .replace(SECRET_PATTERN, "[redacted]")

@@ -99,10 +99,9 @@ div.math-raw { margin-block: 1em; white-space: pre-wrap; }
 @media (max-width: 610px), (pointer: coarse) { .sources-row a { height: 40px; padding: 0 14px 0 12px; } }
 
 .code-block { max-width: 100%; overflow: hidden; text-align: left; background: var(--code-bg); border: 1px solid var(--line); border-radius: var(--r1); }
-.code-head { display: flex; align-items: center; gap: 2px; padding: 4px 6px 4px 14px; color: var(--muted); font-size: var(--t2); }
+.code-head { display: flex; align-items: center; gap: 5px; padding: 5px 6px 4px 14px; color: var(--muted); font-size: var(--t2); }
 .code-head > span { margin-right: auto; overflow-wrap: anywhere; }
 .code-head .copy-btn { padding-inline: 8px; }
-.code-head .copy-btn[aria-pressed="true"] { color: var(--text); background: var(--hover); }
 .code-block pre, .markdown .code-block pre { max-width: 100%; margin: 0; padding: 6px 14px 14px; overflow: auto; color: var(--code-ink); font-size: var(--t2); line-height: 1.65; tab-size: 2; }
 .code-block pre:focus-visible, .markdown-table:focus-visible { outline-offset: -2px; }
 .code-block pre code { font-size: 1em; }
@@ -121,4 +120,10 @@ div.math-raw { margin-block: 1em; white-space: pre-wrap; }
   .answer-foot { gap: 2px; }
   .receipt-pill { gap: 2px 10px; min-height: 36px; }
   .search-steps { display: none; }
+}
+@media (max-height: 480px) {
+  .messages { padding-block: 6px; }
+  .messages li[data-role] + li { margin-top: 14px; }
+  .answer-head { margin-bottom: 4px; }
+  .answer-foot { margin-top: 5px; }
 }

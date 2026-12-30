@@ -212,7 +212,18 @@ export class ScriptedSeller implements SellerTransport {
   async #reach(step: Step, signal?: AbortSignal): Promise<void> {
     this.steps.push(step);
     if (this.hangsAt !== step) return;
-    await new Promise((_, reject) => signal?.addEventListener("abort", () => reject(signal.reason)));
+    if (!signal) throw new Error("A hanging request needs an abort signal");
+    signal.throwIfAborted();
+    // Like a real pending socket, keep the event loop alive for the shopper's
+    // unrefed abort timer, even when this is the only test running.
+    await new Promise<never>((_, reject) => {
+      const onAbort = () => { clearTimeout(guard); reject(signal.reason); };
+      const guard = setTimeout(() => {
+        signal.removeEventListener("abort", onAbort);
+        reject(new Error("The shopper did not stop a hanging request"));
+      }, 1_500);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
   }
 
   async #infer({ headers, body, signal }: SellerRequest): Promise<SellerResponse> {

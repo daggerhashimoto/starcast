@@ -12,25 +12,24 @@
 }
 .chat[data-sidebar="intro"] .chat-mark {
   position: absolute;
-  top: 49%;
-  right: max(4%, (100% - var(--chat-width)) / 2);
-  width: min(34%, 350px, 44dvh);
+  top: 42%;
+  right: calc(var(--start-gutter) + clamp(0px, 14vw - 152px, 44px));
+  width: min(30.5vw, 46dvh, 418px);
   margin: 0;
   transform: translateY(-50%);
 }
 .chat[data-sidebar="intro"] .chat-mark::before { width: 195%; height: 160%; }
-.sc-rim {
-  position: absolute;
-  height: 216%;
-  aspect-ratio: 1672 / 941;
-  right: -69%;
-  top: -35%;
+
+.sc-backdrop, .page-title::before {
+  z-index: -1;
+  pointer-events: none;
   mix-blend-mode: var(--rim-blend);
   filter: var(--rim-filter);
-  opacity: calc(.72 * var(--rim-opacity));
-  mask-image: linear-gradient(transparent, #000 22%, #000 53%, transparent 74%), linear-gradient(90deg, transparent 45%, #000 80% 91%, transparent);
+  opacity: var(--rim-opacity);
   mask-composite: intersect;
 }
+.sc-backdrop { overflow: clip; }
+.sc-rim { position: absolute; aspect-ratio: 1672 / 941; }
 .sc-rim > * { position: absolute; inset: 0; width: 100%; height: 100%; max-width: none; }
 .sc-grain { opacity: .65; }
 .sc-rim canvas:not(.sc-grain) { opacity: 0; transition: opacity .35s ease-out; }
@@ -57,18 +56,146 @@
   70% { opacity: .68; scale: 1 1; }
 }
 
+/* A still crop behind each page's illustration scrolls away with the title. */
+.page-scroll { isolation: isolate; background: var(--bg); }
+.page-title::before {
+  content: "";
+  position: absolute;
+  inset: -38px 0 auto auto;
+  width: min(52%, 540px);
+  height: 140px;
+  background: url("/starcast/arc.png") right -38px top -215px / 1000px auto no-repeat;
+  opacity: calc(.65 * var(--rim-opacity));
+  mask-image: linear-gradient(transparent, #000 29%, #000 61%, transparent),
+    linear-gradient(90deg, transparent, #000 62% 78%, transparent);
+}
+
+@media (width > 790px) {
+  /* The conversation bounds the glass, so opening setup or typing cannot crop it to the heading. */
+  .sc-backdrop { position: absolute; inset: 0; }
+  .chat:not([data-sidebar="intro"]) .sc-backdrop {
+    mask-image: radial-gradient(ellipse 374px 40% at 50% 41%, transparent 64%, #0001 74%, #000),
+      linear-gradient(#000 60%, #000a);
+  }
+  .chat:not([data-sidebar="intro"]) .sc-rim {
+    /* Keep the glint outside the centered 524px of wallet choices, including with the sidebar open. */
+    right: clamp(-16%, 26% - 350px, -2%);
+    bottom: 0;
+    width: 130%;
+    height: 106%;
+  }
+  .chat:not([data-sidebar="intro"]) .sc-grain {
+    mask-image: linear-gradient(90deg, transparent 56%, #000 84%);
+  }
+  /* Prices and quota sit outside the opaque composer, over the lower end of the curve. */
+  .chat:not([data-sidebar="intro"]) .conversation[data-empty="true"] .composer-foot > :not(:empty) {
+    background-color: var(--bg);
+    box-shadow: 0 5px 26px 16px var(--bg);
+  }
+
+  /* The glass follows the page, independent of draft length. */
+  .chat[data-sidebar="intro"] .welcome { position: static; }
+  .chat[data-sidebar="intro"] .sc-backdrop {
+    mask-image: linear-gradient(transparent, #000 13% 88%, transparent),
+      linear-gradient(90deg, transparent 57%, #000 72%);
+  }
+  .chat[data-sidebar="intro"] .sc-rim {
+    height: min(144%, 86vw, 1430px);
+    right: clamp(-16dvh, 27% - 365px, -1%);
+    bottom: 31%;
+    transform: translateY(45.5%);
+  }
+}
 @media (max-width: 790px) {
   .chat-mark { width: 76px; margin-bottom: 16px; }
+  .chat-mark::before { max-width: 100vw; }
   .chat[data-sidebar="intro"] .chat-mark { position: relative; inset: auto; width: 104px; margin: 0 auto 22px; transform: none; }
-  .sc-rim { right: -202%; height: 310%; top: -110%; }
+  /* On narrow screens the controls take the full width. Keep the light above them. */
+  .sc-backdrop {
+    --rise: min(42dvh, 530px);
+    position: relative;
+    flex: none;
+    height: var(--rise);
+    margin: calc(-1 * var(--rise)) -20px 0;
+    mask-image: linear-gradient(transparent, #000 55%, #000 calc(100% - 64px), transparent),
+      linear-gradient(90deg, transparent 48%, #000 77%);
+  }
+  .conversation[data-empty="true"] .transcript { position: relative; }
+  .chat:not([data-sidebar="intro"]) .welcome:has(.choices) .sc-backdrop {
+    mask-image: linear-gradient(transparent, #000 45% 78%, transparent),
+      linear-gradient(90deg, transparent 40%, #000 83%);
+  }
+  .chat:not([data-sidebar="intro"]) .conversation[data-empty="true"] .transcript:not(:has(.choices))::after {
+    content: "";
+    position: absolute;
+    inset: 0 0 auto;
+    height: min(24%, 92px);
+    z-index: -1;
+    pointer-events: none;
+    background: linear-gradient(var(--bg), transparent);
+  }
+  .sc-rim {
+    height: min(105vw, 480px);
+    right: max(-13%, -60px);
+    bottom: 70px;
+    transform: translateY(45.5%);
+  }
+  .page-title::before {
+    top: -24px;
+    width: 102px;
+    height: 84px;
+    background-size: 360px auto;
+    background-position: right -12px top -66px;
+  }
 }
 @media (max-height: 740px) {
   .chat-mark { width: 60px; margin-bottom: 12px; }
   .chat:not([data-sidebar="intro"]):has(.quickstart) .chat-mark { width: 48px; }
 }
+/* Scale the first-visit mark with the space left above the choices. The subtitle drops out at 680px. */
+@media (max-width: 790px) and (height < 840px) {
+  .chat[data-sidebar="intro"] .chat-mark { width: clamp(28px, 50dvh - 316px, 104px); margin-bottom: 4px; }
+}
+@media (max-height: 680px) and (max-width: 790px) {
+  .chat[data-sidebar="intro"] .chat-mark { width: clamp(28px, 100dvh - 584px, 56px); }
+}
 @media (max-height: 740px) and (max-width: 790px) {
-  .chat[data-sidebar="intro"] .chat-mark { width: 64px; margin-bottom: 10px; }
+  .sc-rim { height: min(86vw, 360px); right: -8%; bottom: 48px; }
+}
+@media (max-height: 640px) and (max-width: 790px) {
+  .chat:not([data-sidebar="intro"]) .welcome:has(.choices) .chat-mark { width: 36px; margin-bottom: 4px; }
+  .chat:not([data-sidebar="intro"]) .welcome:has(.choices) .sc-rim { bottom: 32px; }
 }
 @media (max-height: 610px) and (max-width: 790px) {
   .chat[data-sidebar="intro"] .chat-mark { display: none; }
+  .chat[data-sidebar="intro"] .sc-backdrop {
+    position: absolute;
+    inset: 0;
+    margin: 0;
+    height: 82px;
+    mask-image: linear-gradient(transparent, #000 30% 60%, transparent),
+      linear-gradient(90deg, transparent calc(100% - 62px), #000);
+  }
+}
+@media (min-width: 535px) and (max-width: 790px) and (max-height: 560px) {
+  /* With the mark hidden in landscape, keep the glint level with the heading. */
+  .chat:not([data-sidebar="intro"]) .welcome .sc-backdrop { --rise: 92px; top: 30px; }
+  .chat:not([data-sidebar="intro"]) .welcome:not(:has(.choices)) .sc-backdrop { top: 8px; }
+  .chat:not([data-sidebar="intro"]) .welcome .sc-backdrop .sc-rim { bottom: 18px; }
+}
+
+@media (max-width: 790px) and (min-height: 540px) {
+  .conversation[data-home] .welcome .chat-mark {
+    display: block; width: clamp(58px, 100dvh - 507px, min(17dvh, 142px)); margin-bottom: clamp(8px, 2.2dvh, 18px);
+  }
+  .conversation[data-home] .welcome .sc-backdrop {
+    --rise: clamp(148px, 35dvh, 348px); position: relative; inset: auto; height: var(--rise); margin: calc(-1 * var(--rise)) -20px 0;
+    mask-image: linear-gradient(transparent, #000 34% 77%, transparent),
+      linear-gradient(90deg, transparent 39%, #000 81%);
+  }
+  .conversation[data-home] .sc-rim { bottom: clamp(38px, 12dvh, 120px); }
+}
+@media (max-width: 790px) and (max-height: 480px) {
+  .conversation[data-home] .welcome .chat-mark { display: none; }
+  .conversation[data-home] .welcome .sc-backdrop { height: 100%; }
 }

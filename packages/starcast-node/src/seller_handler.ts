@@ -72,6 +72,8 @@ export interface SellerHandlerOptions {
   e2ee?: X25519KeyPair;
   /** What is on sale right now, by `service_id`. */
   offerings: () => ReadonlyMap<string, ServedOffering>;
+  /** Admission can stop while the voucher and close paths stay open. */
+  accepting?: () => boolean;
   keepAliveMs: number;
   /** See `SellerPolicy`. */
   cancelDrainTimeoutMs: number;
@@ -88,6 +90,7 @@ interface Exchange {
 export class SellerHandler implements SellerTransport {
   /** Turns that are still being served, so that a stopping node can wait for them. */
   readonly #running = new Set<Promise<void>>();
+  readonly #admitting = new Set<Promise<SellerResponse>>();
   readonly #stop = new AbortController();
   #accepting = true;
 
@@ -96,7 +99,15 @@ export class SellerHandler implements SellerTransport {
   async request(op: SellerOp, request: SellerRequest): Promise<SellerResponse> {
     const exchange: Exchange = {};
     try {
-      if (op === "infer") return await this.#infer(request, exchange);
+      if (op === "infer") {
+        const pending = this.#infer(request, exchange);
+        this.#admitting.add(pending);
+        try {
+          return await pending;
+        } finally {
+          this.#admitting.delete(pending);
+        }
+      }
       return jsonResponse(
         200,
         op === "voucher" ? await this.#voucher(request) : await this.#close(request, exchange),
@@ -111,10 +122,21 @@ export class SellerHandler implements SellerTransport {
   async drain(drainMs: number): Promise<void> {
     this.#accepting = false;
     const timer = setTimeout(() => this.#stop.abort(), drainMs);
-    await Promise.all(this.#running);
+    await this.finishActive();
     clearTimeout(timer);
     // Channels still waiting to be opened are of no use any more.
     this.#stop.abort();
+  }
+
+  async finishActive(): Promise<void> {
+    await Promise.allSettled(this.#admitting);
+    await Promise.all(this.#running);
+  }
+
+  #requireAdmission(): void {
+    if (!this.#accepting || this.options.accepting?.() === false) {
+      throw new SellerError("overloaded", "This seller is not accepting new work");
+    }
   }
 
   #toSellerError(err: unknown): SellerError {
@@ -128,12 +150,15 @@ export class SellerHandler implements SellerTransport {
   // --- infer ---------------------------------------------------------------
 
   async #infer(request: SellerRequest, exchange: Exchange): Promise<SellerResponse> {
-    if (!this.#accepting) throw new SellerError("overloaded", "This seller is shutting down");
     const { book, domain } = this.options;
     const { headers } = request;
+    if (!headers[E2EE_HEADER]) this.#requireAdmission();
     const auth = this.#readAuth(request, "infer");
     const { body, e2ee, account } = await this.#decrypt(request, auth);
     exchange.e2ee = e2ee;
+    // Bind a pre-execution refusal to the encrypted request. It must never authorize
+    // re-routing a request that already reached a plugin.
+    this.#requireAdmission();
     const inferRequest = readInferRequest(parseJsonBody(body));
     if (inferRequest.request_id !== auth.request_id) throw badAuth("The signature is for another request_id");
 
@@ -142,6 +167,22 @@ export class SellerHandler implements SellerTransport {
       throw new SellerError("unknown_service", `This seller does not serve ${inferRequest.service_id}`);
     }
     const { offering } = served;
+    const { privateRoute } = served.plugin;
+    if (privateRoute) {
+      const buyer = book.find(auth.channel_id)?.state.buyer ?? account?.buyer;
+      if (!e2ee || !buyer || !privateRoute.admits(buyer)) {
+        throw new SellerError("invalid_auth", "This route requires encrypted access and prior processor consent");
+      }
+      if (inferRequest.tools?.length || inferRequest.tool_choice || inferRequest.messages.some((message) =>
+        message.content.some((block) => block.type !== "text"))) {
+        throw new ValidationError("This route only accepts text without tools");
+      }
+    }
+    if (offering.supports_tools === false && (inferRequest.tools?.length || inferRequest.tool_choice ||
+        inferRequest.messages.some((message) => message.content.some((block) =>
+          block.type === "tool_result" || block.type === "tool_call")))) {
+      throw new ValidationError("This offer does not accept tools");
+    }
     if (auth.pricing_hash !== pricingHashHex(offering.pricing_nusd, e2ee?.keys.hashKey)) {
       throw new SellerError("price_changed", "The buyer agreed to other prices than the current ones", {
         pricing_nusd: offering.pricing_nusd,
@@ -154,6 +195,7 @@ export class SellerHandler implements SellerTransport {
     const bodyBytes = Buffer.byteLength(body, "utf8");
     const maxOutputTokens = inferRequest.max_output_tokens;
     const ceilingNusd = turnCeilingNanodollars(bodyBytes, maxOutputTokens, offering.pricing_nusd);
+    this.#requireAdmission();
     const channel = book.find(auth.channel_id) ?? (await this.#open(request, auth, ceilingNusd, account));
     if (!verifyRequestAuth(channel.state.buyerPkHex, auth)) throw badAuth();
     const topUp = headers[TOP_UP_HEADER];
@@ -172,6 +214,12 @@ export class SellerHandler implements SellerTransport {
       ceilingNusd,
       cancel: new AbortController(),
     };
+    this.#requireAdmission();
+    const current = this.options.offerings().get(inferRequest.service_id);
+    if (!current || current.plugin !== served.plugin) throw new SellerError("unknown_service", "This route is unavailable");
+    if (auth.pricing_hash !== pricingHashHex(current.offering.pricing_nusd, e2ee?.keys.hashKey)) {
+      throw new SellerError("price_changed", "Terms changed before admission", { pricing_nusd: current.offering.pricing_nusd });
+    }
     await book.beginTurn(channel, turn);
 
     const contentType = headers.accept?.includes(NDJSON_CONTENT_TYPE) ? NDJSON_CONTENT_TYPE : SSE_CONTENT_TYPE;
@@ -317,7 +365,11 @@ export class SellerHandler implements SellerTransport {
     const signal = AbortSignal.any([mustEnd, drained.signal]);
     const start = (abort: AbortSignal) => {
       isCounted = false;
-      return plugin.infer(request, abort);
+      return plugin.infer(request, abort, {
+        channelId: channel.state.channelIdHex,
+        requestId: turn.requestId,
+        source: plugin.privateRoute ? "private_trial" : "unclassified",
+      });
     };
     try {
       for await (const raw of untilAborted(start, signal)) {
@@ -343,7 +395,7 @@ export class SellerHandler implements SellerTransport {
       if (!finishReason) throw new PluginError("The model server broke off the reply", true);
     } catch (err) {
       if (!signal.aborted) {
-        book.dropTurn(channel, turn.requestId);
+        await book.unbilled(channel, turn, "failed");
         if (!(err instanceof PluginError)) this.#toSellerError(err);
         const error =
           err instanceof PluginError

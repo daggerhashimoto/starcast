@@ -38,6 +38,7 @@ export class TunnelClient {
   #retry: NodeJS.Timeout | null = null;
   #retryMs: number;
   #stopped = false;
+  #online = false;
 
   constructor(options: TunnelClientOptions) {
     this.#options = options;
@@ -46,6 +47,8 @@ export class TunnelClient {
     this.#url.protocol = this.#url.protocol === "http:" ? "ws:" : "wss:";
     this.#url.pathname = `${this.#url.pathname.replace(/\/+$/, "")}${TUNNEL_PATH}`;
   }
+
+  get online(): boolean { return this.#online; }
 
   start(): void {
     const socket = new WebSocket(this.#url, { maxPayload: MAX_DIRECTORY_FRAME_BYTES, perMessageDeflate: false });
@@ -76,6 +79,7 @@ export class TunnelClient {
             maxSilenceMs = Math.round(frame.ping_interval_ms * 2.5);
             heard();
             this.#retryMs = this.#options.minRetryMs ?? 1_000;
+            this.#online = true;
             this.#options.onOnline();
             return;
           case "request":
@@ -91,6 +95,7 @@ export class TunnelClient {
       }
     });
     socket.once("close", (code, reason) => {
+      this.#online = false;
       clearTimeout(silence);
       for (const request of requests.values()) request.abort();
       if (this.#stopped) return;
@@ -107,6 +112,7 @@ export class TunnelClient {
 
   stop(): void {
     this.#stopped = true;
+    this.#online = false;
     if (this.#retry) clearTimeout(this.#retry);
     if (this.#socket?.readyState === WebSocket.OPEN) this.#socket.close(NORMAL_CLOSE);
     else this.#socket?.terminate();

@@ -13,13 +13,15 @@ interface PopupProps {
   buttonClass: string;
   title: string;
   disabled?: boolean;
+  /** Use the full viewport if the controls would leave no room for a choice. */
+  minimumRoom?: number;
   /** Selects the choices, which the arrow keys, Home and End move through. */
   rows: string;
   children: (close: () => void) => ReactNode;
 }
 
 /** A button with a menu above or below it, wherever there is more room. Nothing can clip it: it is in the top layer. */
-export function Popup({ label, className, button, buttonClass, title, disabled, rows, children }: PopupProps) {
+export function Popup({ label, className, button, buttonClass, title, disabled, minimumRoom = 0, rows, children }: PopupProps) {
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -33,9 +35,12 @@ export function Popup({ label, className, button, buttonClass, title, disabled, 
       el!.style.left = `${Math.max(MARGIN, Math.min(button.left, innerWidth - el!.offsetWidth - MARGIN))}px`;
       const above = button.top;
       const below = innerHeight - button.bottom;
-      el!.style.bottom = above >= below ? `${innerHeight - button.top + GAP}px` : "auto";
-      el!.style.top = above >= below ? "auto" : `${button.bottom + GAP}px`;
-      el!.style.maxHeight = `${Math.max(above, below) - GAP - MARGIN}px`;
+      const space = Math.max(above, below) - GAP - MARGIN;
+      const overlay = space < minimumRoom;
+      el!.toggleAttribute("data-overlay", overlay);
+      el!.style.bottom = !overlay && above >= below ? `${innerHeight - button.top + GAP}px` : "auto";
+      el!.style.top = overlay ? `${MARGIN}px` : above >= below ? "auto" : `${button.bottom + GAP}px`;
+      el!.style.maxHeight = `${overlay ? innerHeight - 2 * MARGIN : space}px`;
     }
     el.showPopover();
     place();
@@ -47,7 +52,7 @@ export function Popup({ label, className, button, buttonClass, title, disabled, 
     selected?.scrollIntoView({ block: "nearest" });
     window.addEventListener("resize", place);
     return () => window.removeEventListener("resize", place);
-  }, [open]);
+  }, [open, minimumRoom]);
   useEffect(() => {
     if (!open) return;
     const outside = (event: Event) => {
@@ -93,7 +98,11 @@ export function Popup({ label, className, button, buttonClass, title, disabled, 
       <button type="button" className={buttonClass} ref={trigger} aria-expanded={open} aria-haspopup="dialog"
         title={title} disabled={disabled} onClick={() => setOpen(!open)}>{button}</button>
       {open && (
-        <div ref={menu} popover="manual" className={`popup ${className}`} role="dialog" aria-label={label}>{children(close)}</div>
+        // WebKit can focus the nearest focusable ancestor on press. Keep that focus inside
+        // the popup so the outside handler does not remove a choice before its click.
+        <div ref={menu} popover="manual" className={`popup ${className}`} role="dialog" aria-label={label} tabIndex={-1}>
+          {children(close)}
+        </div>
       )}
     </div>
   );

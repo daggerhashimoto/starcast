@@ -11,6 +11,7 @@
 
 import {
   MAX_OFFERINGS,
+  type OfferingSpec,
   OFFERING_STATUSES,
   type OfferingStatus,
   type ProbeFailure,
@@ -20,6 +21,7 @@ import {
   readArray,
   readBoolean,
   readFinite,
+  readHex,
   readInteger,
   readOneOf,
   readRecord,
@@ -105,6 +107,19 @@ export interface OfferingQuality {
   lastFailure: ProbeFailure | null;
 }
 
+/** Unsigned measurements. A hardware description or URL never establishes verified execution. */
+export interface OfferEvidence {
+  hardware: "linked" | "declared" | "unknown";
+  verified: false;
+  source: "directory_probe" | "none";
+  tools: "passed" | "failed" | "unsupported" | "untested";
+  probes_total: number;
+  last_pass_at_unix: number | null;
+  fresh_until_unix: number | null;
+  next_probe_at_unix: number | null;
+  busy: boolean;
+}
+
 /** One offering in `GET /v1/telemetry/quality`. All numbers cover the last `window` probes. */
 export interface OfferingTelemetry {
   seller_id: string;
@@ -133,9 +148,15 @@ interface ProbeOutcome {
   passed: boolean;
   /** Also null for a failure of unknown kind, from a state file that did not say. */
   failure: ProbeFailure | null;
+  at?: number;
+  ttftMs?: number | null;
+  tokensPerSec?: number | null;
 }
 
 interface Track {
+  termsDigest: string | null;
+  lastPassAt: number | null;
+  toolFailure: boolean;
   status: OfferingStatus;
   verificationTier: VerificationTier;
   /** What the listing is based on. Starts over when the offering drops off the list. */
@@ -213,6 +234,44 @@ export class QualityTracker {
     return this.dueAt(sellerId, serviceId) <= this.options.now();
   }
 
+  /** The circuit breaker tolerates transient faults. Stale passes and broken tool claims still
+   * disqualify the offer for publication, including when the shopper itself is down. */
+  admissible(sellerId: string, offering: OfferingSpec): boolean {
+    const track = this.#find(sellerId, offering.service_id);
+    if (track?.lastFailure) return false;
+    if (track?.toolFailure && offering.supports_tools !== false) return false;
+    if (track?.lastPassAt != null && this.options.now() >= track.lastPassAt + this.policy.maxScoreAgeMs) return false;
+    return (track?.status ?? this.options.initialStatus) === "listed";
+  }
+
+  evidence(sellerId: string, offering: OfferingSpec, probing: boolean): OfferEvidence {
+    const track = this.#find(sellerId, offering.service_id);
+    const passed = track?.lastPassAt ?? null;
+    const freshUntil = passed === null ? null : passed + this.policy.maxScoreAgeMs;
+    const fresh = freshUntil !== null && freshUntil > this.options.now();
+    return {
+      hardware: offering.tee_attestation_url ? "linked" : offering.hardware_hint ? "declared" : "unknown",
+      verified: false,
+      source: track?.lastProbeAt == null ? "none" : "directory_probe",
+      tools: offering.supports_tools === false ? "unsupported" :
+        track?.toolFailure ? "failed" : fresh ? "passed" : "untested",
+      probes_total: track?.outcomes.length ?? 0,
+      last_pass_at_unix: passed === null ? null : Math.floor(passed / 1000),
+      fresh_until_unix: freshUntil === null ? null : Math.ceil(freshUntil / 1000),
+      next_probe_at_unix: !probing ? null : Math.ceil(
+        Math.max(track?.nextProbeAt ?? this.options.now(), this.#sellers.get(sellerId)?.restsUntil ?? 0) / 1000),
+      busy: track?.busySince != null,
+    };
+  }
+
+  samples(sellerId: string, serviceId: string) {
+    return (this.#find(sellerId, serviceId)?.outcomes ?? []).map((outcome) => ({
+      at_unix: outcome.at === undefined ? null : Math.floor(outcome.at / 1000),
+      passed: outcome.passed, failure: outcome.failure,
+      ttft_ms: outcome.ttftMs ?? null, tokens_per_sec: outcome.tokensPerSec ?? null,
+    }));
+  }
+
   /** When the next probe is due. */
   dueAt(sellerId: string, serviceId: string): number {
     return this.#track(sellerId, serviceId).nextProbeAt;
@@ -282,11 +341,15 @@ export class QualityTracker {
     track.verificationTier = tier ?? track.verificationTier;
     track.scores = [...track.scores, result.score].slice(-policy.window);
     const { score, failure } = result;
-    track.outcomes = [...track.outcomes, { score, passed: failure === null, failure }].slice(-policy.window);
+    track.outcomes = [...track.outcomes, {
+      score, passed: failure === null, failure, at: now, ttftMs: result.ttftMs, tokensPerSec: result.tokensPerSec,
+    }].slice(-policy.window);
     track.lastFailure = failure;
     this.#paceSeller(sellerId, result.timedOut ?? false);
 
     if (result.failure === null) {
+      track.toolFailure = false;
+      track.lastPassAt = now;
       track.ttftMs = result.ttftMs;
       track.tokensPerSec = result.tokensPerSec;
       track.failuresInRow = 0;
@@ -296,6 +359,7 @@ export class QualityTracker {
         track.status = "listed";
       }
     } else {
+      if (result.failure === "bad_tool_call") track.toolFailure = true;
       track.passesInRow = 0;
       track.failuresInRow += 1;
       if (track.failuresInRow >= policy.failuresToSuspend) track.status = "suspended";
@@ -357,10 +421,31 @@ export class QualityTracker {
     track.nextProbeAt = this.options.now();
   }
 
+  /** A restored quality file can outlive its tunnel and even the in-memory manifest. Keep the audit
+   * window and suspension, but never let a new socket inherit the old socket's qualification. */
+  requalifySeller(sellerId: string): void {
+    for (const track of this.#tracks.get(sellerId)?.values() ?? []) {
+      track.lastPassAt = null;
+      if (track.status === "suspended") continue;
+      this.#startOver(track);
+      track.nextProbeAt = this.options.now();
+    }
+  }
+
   /** Notes that a seller still offers it, so that `prune` keeps what is known about it. */
-  seen(sellerId: string, serviceId: string, tier?: VerificationTier): void {
-    const track = this.#tracks.get(sellerId)?.get(serviceId);
+  seen(sellerId: string, serviceId: string, tier?: VerificationTier, termsDigest?: string): void {
+    const track = termsDigest ? this.#track(sellerId, serviceId) : this.#tracks.get(sellerId)?.get(serviceId);
     if (!track) return;
+    if (termsDigest && termsDigest !== track.termsDigest) {
+      // Preserve the telemetry window and any suspension across price or capability changes.
+      if (track.status !== "suspended" && track.lastProbeAt !== null) {
+        this.#startOver(track);
+        track.nextProbeAt = this.options.now();
+      }
+      track.termsDigest = termsDigest;
+      track.lastPassAt = null;
+      track.passesInRow = 0;
+    }
     track.lastSeenAt = this.options.now();
     track.verificationTier = tier ?? track.verificationTier;
   }
@@ -455,6 +540,9 @@ export class QualityTracker {
     let track = this.#find(sellerId, serviceId);
     if (!track) {
       track = {
+        termsDigest: null,
+        lastPassAt: null,
+        toolFailure: false,
         status: this.options.initialStatus,
         verificationTier: "community",
         scores: [],
@@ -521,10 +609,15 @@ function readTrack(value: unknown, label: string): { sellerId: string; serviceId
   const outcomes = optional(raw.outcomes, (value) =>
     readArray(value, `${label}.outcomes`, 10_000).map((entry): ProbeOutcome => {
       const outcome = readRecord(entry, `${label}.outcomes`);
+      const measure = (name: string) => optional(outcome[name], (v) =>
+        readFinite(v, `${label}.outcomes.${name}`, 0, Number.MAX_SAFE_INTEGER));
       return {
         score: readFinite(outcome.score, `${label}.outcomes.score`, 0, 1),
         passed: readBoolean(outcome.passed, `${label}.outcomes.passed`),
         failure: failure(outcome.failure, "outcomes.failure"),
+        at: measure("at"),
+        ttftMs: measure("ttftMs") ?? null,
+        tokensPerSec: measure("tokensPerSec") ?? null,
       };
     }),
   );
@@ -532,6 +625,9 @@ function readTrack(value: unknown, label: string): { sellerId: string; serviceId
     sellerId: sellerId!,
     serviceId: rest.join("/"),
     track: {
+      termsDigest: optional(raw.termsDigest, (v) => readHex(v, "termsDigest", 32)) ?? null,
+      lastPassAt: maybe("lastPassAt"),
+      toolFailure: optional(raw.toolFailure, (v) => readBoolean(v, "toolFailure")) ?? lastFailure === "bad_tool_call",
       status: readOneOf(raw.status, `${label}.status`, OFFERING_STATUSES),
       verificationTier:
         optional(raw.verificationTier, (v) => readOneOf(v, `${label}.verificationTier`, VERIFICATION_TIERS)) ??

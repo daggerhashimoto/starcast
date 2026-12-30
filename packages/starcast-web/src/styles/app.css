@@ -2,6 +2,7 @@
 @import "./fonts.css";
 @import "./tokens.css";
 @import "./chrome.css";
+@import "./gallery.css";
 @import "./chat.css";
 @import "./atmosphere.css";
 @import "./picker.css";
@@ -10,6 +11,7 @@
 @import "./models.css";
 @import "./points.css";
 @import "./connect.css";
+@import "./buttons.css";
 
 * { scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
 .changing-theme *, .changing-theme *::before, .changing-theme *::after { transition: none !important; }
@@ -54,34 +56,29 @@ button svg, a svg, .inline svg, .between svg, .notice svg { flex: none; }
 .inline, .between, .btn, .icon-btn, .text-link, .badge, .copy-value, .copy-btn, .input-shell { display: inline-flex; align-items: center; gap: 8px; }
 .between { display: flex; justify-content: space-between; }
 .btn, .icon-btn, .text-link, .copy-btn { justify-content: center; font-size: var(--t3); font-weight: var(--medium); line-height: 1.3; }
-.btn { min-height: 40px; padding: 8px 16px; color: var(--text); background: var(--raised); border: 1px solid var(--line-strong); border-radius: var(--r1); white-space: nowrap; }
-.btn:hover:not(:disabled) { background: var(--hover); border-color: var(--line-strong); }
-.btn.primary { color: var(--accent-ink); background: var(--accent); border-color: transparent; }
-.btn.primary:hover:not(:disabled) { background: var(--accent-hover); }
-.btn.destructive { color: var(--bg); background: var(--danger); border-color: transparent; }
-.btn.destructive:hover:not(:disabled) { opacity: .88; }
-.btn.compact { min-height: 32px; padding: 5px 12px; font-size: var(--t2); }
+.btn { min-height: 40px; padding: 9px 17px; color: var(--text); border-radius: 11px; white-space: nowrap; }
+.btn.compact { min-height: 32px; padding: 6px 13px; font-size: var(--t2); border-radius: var(--r1); }
 .icon-btn, .copy-btn { color: var(--muted); border-radius: var(--r1); min-width: 32px; min-height: 32px; }
-.icon-btn:hover:not(:disabled), .copy-btn:hover, .icon-btn[aria-expanded="true"] { background: var(--hover); color: var(--text); }
+.icon-btn:hover:not(:disabled), .copy-btn:where(:hover), .icon-btn[aria-expanded="true"] { color: var(--text); }
 .text-link { color: var(--sub); gap: 6px; }
 .text-link:hover:not(:disabled) { color: var(--text); text-decoration: underline; }
 .positive { color: var(--accent); }
 .danger { color: var(--danger); }
-.warning, .relay-line { color: var(--warning); }
+.warning { color: var(--warning); }
 .truncate { min-width: 0; }
 
 .badge { max-width: 100%; width: fit-content; gap: 5px; padding: 2px 8px; color: var(--sub); font-size: var(--t1); font-weight: var(--medium); line-height: 1.5; background: var(--raised); border-radius: 4px; overflow-wrap: anywhere; }
 .badge.secure { color: var(--accent); background: var(--tint); }
 .badge.warning { color: var(--warning); background: var(--warning-bg); }
 /* The free relay: amber where a lock would be green, and never a lock. */
-.badge.relay { color: var(--warning); background: var(--warning-bg); white-space: nowrap; }
+.badge.relay { white-space: nowrap; }
 .badge.failed { color: var(--danger); background: var(--danger-bg); }
 /* An encrypted reply says so with its lock alone. One that is not says it in words. */
 .seal { display: inline-flex; color: var(--accent); }
 
 .copy-value { max-width: 100%; gap: 4px; }
 .copy-value .mono { min-width: 0; user-select: all; }
-.copy-btn { min-width: 28px; min-height: 28px; font-size: var(--t2); gap: 6px; flex: none; }
+.copy-btn { min-width: 28px; min-height: 28px; padding-inline: 7px; font-size: var(--t2); gap: 6px; flex: none; }
 .copy-btn.positive { color: var(--accent); }
 .notice { display: flex; align-items: flex-start; gap: 10px; padding: 11px 14px; color: var(--sub); font-size: var(--t3); line-height: 1.5; background: var(--raised); border-radius: var(--r1); overflow-wrap: anywhere; }
 .notice svg { margin-top: 3px; }
@@ -107,7 +104,7 @@ input, textarea { caret-color: var(--accent); color: var(--text); outline: none;
 input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
 input { flex: 1; width: 100%; padding-block: 8px; }
 input[type="search"]::-webkit-search-cancel-button { display: none; }
-.input-shell .clear-search { margin: -2px -8px -2px 0; min-width: 32px; min-height: 32px; border-radius: 50%; }
+.input-shell .clear-search { margin: -2px -8px -2px 0; min-width: 32px; min-height: 32px; }
 .search-form { display: flex; gap: 8px; }
 .search-form .input-shell { flex: 1; }
 .select-shell { position: relative; display: inline-flex; min-width: 0; }
@@ -118,11 +115,7 @@ input[type="search"]::-webkit-search-cancel-button { display: none; }
 
 .segmented { display: inline-flex; align-items: center; gap: 2px; padding: 3px; background: var(--raised); border-radius: 10px; }
 .segmented :is(button, a) { display: inline-flex; align-items: center; justify-content: center; min-height: 30px; padding: 4px 13px; color: var(--sub); font-size: var(--t2); font-weight: var(--medium); white-space: nowrap; border-radius: 7px; }
-.segmented :is(button, a):hover { color: var(--text); }
-.segmented :is([aria-pressed="true"], [aria-current]) { color: var(--accent); background: var(--bg); box-shadow: 0 0 0 1px var(--line-strong); }
-.pill { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 5px 13px; color: var(--sub); font-size: var(--t2); font-weight: var(--medium); white-space: nowrap; border: 1px solid var(--line); border-radius: 20px; }
-.pill:hover:not(:disabled) { color: var(--text); border-color: var(--line-strong); }
-.pill[aria-pressed="true"] { color: var(--accent); background: var(--tint); border-color: transparent; }
+.pill { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 6px 14px; color: var(--sub); font-size: var(--t2); font-weight: var(--medium); white-space: nowrap; border-radius: var(--r1); }
 
 .panel { min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: var(--r2); }
 /* The illuminated rim belongs to the typing surface and the epoch summary. */
@@ -157,22 +150,34 @@ input[type="range"]:focus-visible { outline: 2px solid var(--accent); outline-of
 
 .view { min-width: 0; min-height: 0; height: 100%; }
 .page-scroll { height: 100%; overflow: hidden auto; overscroll-behavior-y: contain; }
-.page { width: min(var(--page-width), 100% - 2 * var(--page-pad)); margin-inline: auto; padding-block: 44px max(72px, env(safe-area-inset-bottom)); overflow-wrap: anywhere; }
-.page-title { position: relative; display: flex; align-items: flex-end; justify-content: space-between; gap: 16px 24px; margin-bottom: 30px; padding-right: 158px; }
+.page { width: min(var(--page-width), 100% - 2 * var(--page-pad)); margin-inline: auto; padding-block: 38px max(72px, env(safe-area-inset-bottom)); overflow-wrap: anywhere; }
+.page-title { position: relative; display: flex; align-items: flex-end; justify-content: space-between; gap: 16px 24px; margin-bottom: 20px; padding-right: 136px; }
+.page-title > div { min-width: 0; }
 .page-title::after {
   position: absolute;
   content: "";
   pointer-events: none;
   inset: 50% 8px auto auto;
   transform: translateY(-50%);
-  width: 136px;
+  width: 108px;
   aspect-ratio: 1;
   background: var(--page-art) center / contain no-repeat;
   filter: drop-shadow(0 8px 14px var(--glint));
 }
 .page-title h1, .hero h1 { font-weight: 520; letter-spacing: -.04em; line-height: 1.08; }
-.page-title h1 { font-size: 40px; }
+.page-title h1 { font-size: 38px; }
 .page-title p { margin-top: 10px; max-width: 74ch; font-size: 15px; text-wrap: pretty; }
+:where(.page-tabs) { display: flex; gap: 4px 24px; margin-bottom: 20px; border-bottom: 1px solid var(--line); }
+:where(.page-tabs) > :is(a, button) {
+  display: grid;
+  align-items: center;
+  min-height: 44px;
+  padding-inline: 2px;
+  color: var(--muted);
+  font-weight: var(--medium);
+}
+.page-tabs > :is(:hover, [aria-current], [aria-pressed="true"]) { color: var(--text); }
+.page-tabs > :is([aria-current], [aria-pressed="true"]) { box-shadow: inset 0 -2px var(--accent); }
 .page > .notice { margin-block: 16px; }
 .empty-list { padding: 48px 20px; color: var(--muted); text-align: center; }
 .empty-list .text-link { margin-left: 8px; color: var(--accent); }
@@ -189,12 +194,13 @@ input[type="range"]:focus-visible { outline: 2px solid var(--accent); outline-of
   .segmented :is(button, a) { min-height: 36px; }
   /* Below this a phone zooms in on the field. */
   .input-shell input, .select-shell select { font-size: var(--t4); }
-  .page { padding-block: 26px 48px; }
-  .page-title { align-items: flex-start; padding-right: 0; margin-bottom: 20px; }
-  .page-title::after { inset: -14px 0 auto auto; width: 68px; transform: none; }
-  .page-title h1 { padding-right: 72px; font-size: 32px; }
+  .page { padding-block: 24px max(48px, env(safe-area-inset-bottom)); }
+  .page-title { align-items: flex-start; padding-right: 0; margin-bottom: 16px; }
+  :where(.page-tabs) { margin-bottom: 16px; }
+  .page-title::after { inset: -11px 0 auto auto; width: 54px; transform: none; }
+  .page-title h1 { min-height: 36px; padding-right: 62px; font-size: clamp(26px, 7.7vw, 30px); }
   .page-title p { font-size: var(--t3); }
-  .page .page-title p { margin-top: 18px; }
+  .page .page-title p { margin-top: 12px; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition: none !important; scroll-behavior: auto !important; }

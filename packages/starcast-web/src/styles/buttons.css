@@ -1,0 +1,84 @@
+/* The web and desktop shells share the finish. Each control keeps its own size. */
+:root {
+  --btn-fill: #252e30;
+  --btn-gloss: linear-gradient(#ffffff14, transparent 56%, #00110e30);
+  --btn-glint: #ffffff2b;
+  --btn-edge: #d6fff214;
+  --btn-shadow: 0 1px 2px #0005, 0 3px 7px #0003;
+  --btn-mint: #77e4be;
+  --btn-mint-gloss: linear-gradient(#e5fff955, transparent 56%, #00805b47);
+  --btn-mint-glint: #edfff9aa;
+}
+:root[data-theme="light"] {
+  --btn-fill: #f4f7f6;
+  --btn-gloss: linear-gradient(#ffffffdb, transparent 56%, #0c413113);
+  --btn-glint: #ffffffed;
+  --btn-edge: #123d3026;
+  --btn-shadow: 0 1px 2px #07292017, 0 3px 6px #0729200a;
+  --btn-mint: #087052;
+  --btn-mint-gloss: linear-gradient(#84ffd51f, transparent 56%, #002c1f4d);
+  --btn-mint-glint: #ceffec5c;
+}
+
+/* Closely spaced tools catch less light than standalone buttons. */
+:is(.icon-btn, .copy-btn, .tool, .tool-toggle, .effort-toggle, .file-remove, .activity-link, .choice),
+:is(.seg, .segmented, .start-modes, .tool-tabs) > :is(button, a) {
+  --btn-fill: var(--raised);
+  --btn-gloss: linear-gradient(#ffffff0e, transparent 56%, #00110e10);
+  --btn-glint: var(--btn-edge);
+  --btn-shadow: 0 1px 2px #0002;
+}
+
+:is(
+  .btn, .icon-btn, .copy-btn, .pill, .new-chat, .jump-latest, .file-remove,
+  .model-toggle, .effort-toggle, .tool-toggle, .cost-button, .send,
+  .choice, .tool, .activity-link, .pick, .go, :where(.meta) > button,
+  :where(.seg, .segmented, .start-modes, .tool-tabs) > :is(button, a)
+) {
+  background: var(--btn-gloss) var(--btn-fill);
+  box-shadow: inset 0 1px var(--btn-glint), inset 0 -1px #00110e30,
+    inset 0 0 0 1px var(--btn-edge), var(--btn-shadow);
+  transition: background-color var(--ease), color var(--ease), box-shadow var(--ease), opacity var(--ease);
+
+  &:is(.primary, .main-btn, .send, .go, [aria-pressed="true"], [aria-current="page"]):where(:not([data-paused])) {
+    --btn-fill: var(--btn-mint);
+    --btn-gloss: var(--btn-mint-gloss);
+    --btn-glint: var(--btn-mint-glint);
+    --btn-edge: #05432f38;
+    --facet: currentColor;
+    color: var(--accent-ink);
+  }
+
+  &:is(.primary, .main-btn, .destructive, .big.red) { font-weight: 600; }
+  &.red { color: var(--danger); }
+  &:is(.destructive, .red:where(.big)) {
+    --btn-fill: var(--danger);
+    --btn-glint: #ffffff78;
+    --btn-gloss: linear-gradient(#ffffff24, transparent 56%, #8c0b1340);
+    color: var(--accent-ink);
+  }
+
+  &:is(:disabled, [aria-disabled="true"]) {
+    --btn-fill: var(--raised);
+    --btn-gloss: linear-gradient(#ffffff09, #00000009);
+    --btn-glint: var(--line);
+    --btn-edge: transparent;
+    --btn-shadow: 0 0 transparent;
+    color: var(--muted);
+    opacity: 1;
+  }
+  &:not(:disabled, [aria-disabled="true"]):hover {
+    background-color: color-mix(in srgb, var(--btn-fill) 90%, var(--text));
+  }
+  &:not(:disabled, [aria-disabled="true"]):active {
+    background-color: color-mix(in srgb, var(--btn-fill) 92%, #001912);
+    box-shadow: inset 0 2px 4px #00191240, inset 0 0 0 1px var(--btn-edge);
+    transition-duration: 50ms;
+  }
+
+  @media (forced-colors: active) {
+    border: 1px solid ButtonText;
+    &:is([aria-pressed="true"], [aria-current="page"]) { border-color: Highlight; }
+    &:disabled { border-color: GrayText; }
+  }
+}

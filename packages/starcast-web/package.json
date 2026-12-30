@@ -14,8 +14,8 @@
     "build:desktop": "vite build --config vite.desktop.config.ts",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.test.json",
-    "test": "node test/build.mjs && node --test '.test-build/starcast-web/test/*.test.js'",
-    "test:browser": "npm run build && npm run build:desktop && node test/build.mjs && node --test '.test-build/starcast-web/test/browser/!(rendering).test.js' && node --test .test-build/starcast-web/test/browser/rendering.test.js"
+    "test": "node test/build.mjs && node --test --test-concurrency=1 '.test-build/starcast-web/test/*.test.js'",
+    "test:browser": "npm run build && npm run build:desktop && node test/build.mjs && node --test --test-concurrency=1 '.test-build/starcast-web/test/browser/!(rendering).test.js' && node --test .test-build/starcast-web/test/browser/rendering.test.js"
   },
   "dependencies": {
     "@stellar/freighter-api": "^6.0.1",
@@ -35,6 +35,7 @@
     "@types/react": "^19.1.2",
     "@types/react-dom": "^19.1.2",
     "@vitejs/plugin-react": "^4.4.1",
+    "axe-core": "4.14.1",
     "playwright": "^1.66.0",
     "tailwindcss": "^4.1.4",
     "typescript": "~5.8.3",

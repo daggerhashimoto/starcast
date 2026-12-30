@@ -3,6 +3,11 @@
 
 export const PLATE = [1672, 941] as const;
 
+/** Neither canvas needs more pixels than the original artwork, even on a full-width display. */
+export function plateScale(canvas: HTMLCanvasElement) {
+  return Math.min(devicePixelRatio || 1, 1.25, PLATE[0] / canvas.clientWidth, PLATE[1] / canvas.clientHeight);
+}
+
 /** The rim traced from the artwork, bottom left to top right: x, y, and the ribbon's width there. */
 const rim = [
   715, 937, 56, 740, 914, 56, 766, 893, 56, 792, 872, 56, 818, 851, 55, 845, 831, 55, 872, 812, 55,
@@ -171,7 +176,7 @@ function build(canvas: HTMLCanvasElement, plate: HTMLImageElement) {
   return { gl, time: place("time"), pulses: place("pulses"), pointer: place("pointer") };
 }
 
-export function ribbonLight(canvas: HTMLCanvasElement, plate: HTMLImageElement) {
+export function ribbonLight(canvas: HTMLCanvasElement, plate: HTMLImageElement, edgeAt: (height: number) => number) {
   let scene: ReturnType<typeof build> | undefined;
   const pulses: Pulse[] = [];
   const pointer = { x: 0, y: 0, near: 0, target: 0 };
@@ -219,11 +224,13 @@ export function ribbonLight(canvas: HTMLCanvasElement, plate: HTMLImageElement) 
   function follow(event: PointerEvent) {
     if (event.pointerType === "touch" || !ready()) return;
     const box = plate.getBoundingClientRect();
-    // Ignore the masked portion of the image, which extends across the text.
-    if (!box.width || !box.height || event.clientX < box.left + box.width * .45 ||
-        event.clientX > box.right || event.clientY < box.top || event.clientY > box.top + box.height * .75) return;
-    pointer.x = ((event.clientX - box.left) / box.width) * PLATE[0];
-    pointer.y = ((event.clientY - box.top) / box.height) * PLATE[1];
+    if (!box.width || !box.height) return;
+    const x = (event.clientX - box.left) / box.width;
+    const y = (event.clientY - box.top) / box.height;
+    // Follow the entire curve, including the part below the composer. Leave the empty center idle.
+    if (y < 0 || y > 1 || x > 1 || Math.abs(x - edgeAt(y)) > .16) return;
+    pointer.x = x * PLATE[0];
+    pointer.y = y * PLATE[1];
     pointer.target = 1;
     lastMove = performance.now();
     wake();
@@ -241,8 +248,7 @@ export function ribbonLight(canvas: HTMLCanvasElement, plate: HTMLImageElement) 
       const seconds = Math.min(now - last, 100) / 1000;
       last = now;
       const { gl } = scene;
-      // The artwork has no more detail than this, whatever the screen's density.
-      const scale = Math.min(devicePixelRatio || 1, 1.25);
+      const scale = plateScale(canvas);
       const width = Math.round(canvas.clientWidth * scale),
         height = Math.round(canvas.clientHeight * scale);
       if (!width || !height) return stop();

@@ -6,22 +6,24 @@ import { useVault } from "../hooks/useVault.js";
 import { useWallet } from "../hooks/useWallet.js";
 import { STARCAST_CONFIG } from "../lib/config.js";
 import { errorText } from "../lib/validate.js";
+import { Activity, type ActivityStart } from "./Activity.js";
 import type { AppCommand, SettingValues } from "./bridge.js";
-import { Composer, type ComposerHandle } from "./Composer.js";
+import { Composer, type ComposerHandle, useDrafts } from "./Composer.js";
 import { Details } from "./Details.js";
 import { billed, chatAsMarkdown, fileName, lastReply, receiptsAsJson } from "./files.js";
 import { FirstStart } from "./FirstStart.js";
 import { AddFunds, Purse, Withdraw, useWatch } from "./Funds.js";
 import { host, isMac, shortcut } from "./host.js";
+import { Ic } from "./icons.js";
 import { NO_RELAY } from "./no_relay.js";
 import { SORTS, menuModels, modelName, modelRows } from "./models.js";
-import { short } from "./money.js";
+import { exact, short } from "./money.js";
 import { Question, Sheet, Tool, usePreference } from "./parts.js";
 import { EFFORTS, EffortPicker, ModelPicker } from "./Pickers.js";
 import { services } from "./services.js";
 import { Settings, type Tab } from "./Settings.js";
 import { THEMES, showTheme } from "./theme.js";
-import { isUnsettled, useSettling } from "./settling.js";
+import { useSettling } from "./settling.js";
 import { Sidebar } from "./Sidebar.js";
 import { Talk } from "./Talk.js";
 import { useMoney } from "./useMoney.js";
@@ -32,22 +34,23 @@ const SMALLEST_RESERVE_STROOPS = 100_000n;
 
 type Open =
   | { type: "settings"; tab: Tab }
+  | ({ type: "activity" } & ActivityStart)
+  | { type: "clear-activity" }
   | { type: "add-funds" }
   | { type: "withdraw" }
   | { type: "delete-chat"; id: string }
   | { type: "delete-chats" }
   /** Some sellers did not settle, so the wallet goes only if the user says so again. */
-  | { type: "delete-wallet" }
+  | { type: "delete-wallet"; held: bigint | null }
   | { type: "notice"; title: string; text: string };
 
 export function App() {
-  const { keychain } = services();
+  const { keychain, activity } = services();
   const directory = useDirectory();
   const wallet = useWallet();
   const vault = useVault(wallet);
   const chat = useV2Chat({ wallet, vault, relay: NO_RELAY, offerings: directory.offerings });
   const money = useMoney(wallet, vault, chat.isSettling);
-  const settling = useSettling(chat, vault, wallet.isConnecting);
 
   const [theme, setTheme] = usePreference("theme", THEMES);
   const [sidebar, setSidebar] = usePreference("sidebar", ["open", "closed"]);
@@ -63,19 +66,46 @@ export function App() {
   const [receiptId, setReceiptId] = useState<string | null>(null);
   const [values, setValues] = useState<SettingValues | null>(null);
   const [walletNote, setWalletNote] = useState<string | null>(null);
+  const [checkingWallet, setCheckingWallet] = useState(false);
 
   const composer = useRef<ComposerHandle>(null);
+  const drafts = useDrafts();
   const search = useRef<HTMLInputElement>(null);
+  const [focusTarget, setFocusTarget] = useState<"search" | { chatId: string; messageId: string } | null>(null);
   const purse = useRef<HTMLButtonElement>(null);
   const modelButton = useRef<HTMLButtonElement>(null);
   const effortButton = useRef<HTMLButtonElement>(null);
   const togglePopover = useCallback((name: "models" | "effort" | "purse") => setPopover((now) => (now === name ? null : name)), []);
   const closePopover = useCallback(() => setPopover(null), []);
   const closeSheet = useCallback(() => setOpen(null), []);
+  const inspectChannel = useCallback((channelId?: string) => {
+    setPopover(null);
+    setOpen({ type: "activity", view: "channels", ...(channelId && { channelId }) });
+  }, []);
+  const viewActivity = useCallback((messageId?: string) => {
+    setPopover(null);
+    setOpen({ type: "activity", view: "requests", ...(messageId && { messageId }) });
+  }, []);
+  const settling = useSettling(chat, vault, wallet.isConnecting, inspectChannel);
 
   // --- What the app around the page has to know ----------------------------
 
   const { isStreaming, isSettling, streamingChatId, activeChat, activeChatId, chats, selectedOffering } = chat;
+  // Native commands can arrive before React mounts a newly opened sidebar or conversation.
+  useLayoutEffect(() => {
+    if (!focusTarget) return;
+    setFocusTarget(null);
+    if (isStartOpen || open) return;
+    if (focusTarget === "search") {
+      search.current?.focus();
+      search.current?.select();
+      return;
+    }
+    if (focusTarget.chatId !== activeChatId) return;
+    const reply = [...document.querySelectorAll<HTMLElement>("[data-turn]")].find(el => el.dataset.turn === focusTarget.messageId);
+    reply?.focus({ preventScroll: true });
+    reply?.scrollIntoView({ block: "center" });
+  }, [focusTarget, isStartOpen, open, activeChatId]);
   const isBusy = isStreaming || isSettling || wallet.isConnecting || vault.pending !== null;
   useEffect(() => void host.setBusy(isBusy), [isBusy]);
 
@@ -105,7 +135,7 @@ export function App() {
     const reply = chats.find(({ id }) => id === ended)?.messages.at(-1);
     // Without its text or title: others may see the screen.
     if (reply?.status === "complete") host.notify("Your reply is ready", `${modelName(reply.model)} has answered.`);
-    if (reply?.status === "error") host.notify("A reply failed", "Open Starcast to see why.");
+    if (reply?.status === "error") host.notify("Couldn’t finish a reply", "Open Starcast to see why.");
   }, [streamingChatId, chats, values]);
 
   const rows = useMemo(
@@ -137,11 +167,20 @@ export function App() {
     void startDemo();
   }, [keychain, startDemo, setLater]);
 
-  // The app was closed in the middle of the setup.
+  // If setup stopped while the deposit was in flight, recover that exact
+  // transaction before offering another one. The keychain resumes before mount.
+  const unresolved = wallet.active ? vault.unconfirmed[0]?.move ??
+    (money.depositsPaused && !isReady ? "deposit" : undefined) : undefined;
   useLayoutEffect(() => {
-    if (isStartOpen && wallet.active && wallet.demoProvisionStep === "idle") void startDemo();
+    if (isStartOpen && !unresolved && wallet.active && wallet.demoProvisionStep === "idle") void startDemo();
     // Only as the app starts. After that the user decides.
   }, []);
+
+  useLayoutEffect(() => {
+    if (!isStartOpen || !unresolved || isBusy) return;
+    setStartOpen(false);
+    setOpen({ type: unresolved === "deposit" ? "add-funds" : "withdraw" });
+  }, [isStartOpen, unresolved, isBusy]);
 
   useEffect(() => {
     if (!isStartOpen || !isReady) return;
@@ -168,11 +207,20 @@ export function App() {
   }, [keychain, clearDemoWallet, setLater]);
 
   async function deleteWallet() {
-    if (locked > 0n) {
-      setWalletNote("Settling payments first…");
-      const left = (await settling.settle()).filter(isUnsettled);
+    if (!wallet.active || checkingWallet || settling.isBlocked) return;
+    setCheckingWallet(true);
+    setWalletNote(locked > 0n ? "Finishing payments first…" : "Checking open payments…");
+    try {
+      if (locked > 0n) await settling.settle();
+      // Removed or unreadable local records can make settleAll return an empty list
+      // while the contract still holds the buyer's funds.
+      const account = await services().ledger.getBuyer(wallet.active.address);
+      if (account && account.lockedStroops > 0n) return setOpen({ type: "delete-wallet", held: account.lockedStroops });
+    } catch {
+      return setOpen({ type: "delete-wallet", held: null });
+    } finally {
+      setCheckingWallet(false);
       setWalletNote(null);
-      if (left.length > 0) return setOpen({ type: "delete-wallet" });
     }
     await removeWallet();
   }
@@ -187,12 +235,18 @@ export function App() {
 
   // --- Chats ---------------------------------------------------------------
 
-  const { newChat, selectChat, deleteChat, selectModel, sendMessage, stopGeneration } = chat;
+  const { newChat, selectChat, deleteChat, selectModel, stopGeneration } = chat;
   const focusComposer = () => composer.current?.focus();
   const startNew = useCallback(() => {
+    composer.current?.carryDraft(false);
     newChat();
     focusComposer();
   }, [newChat]);
+  const chooseModel = (id: string) => {
+    if (id === selectedOffering?.id || !rows.some(row => row.id === id && !row.blocked)) return;
+    if (activeChatId) composer.current?.carryDraft(true);
+    selectModel(id, chat.outputLimit);
+  };
   const openChat = useCallback((id: string) => {
     selectChat(id);
     focusComposer();
@@ -212,12 +266,12 @@ export function App() {
 
   const addFunds = useCallback(() => {
     setPopover(null);
-    if (isReady) return setOpen({ type: "add-funds" });
+    if (isReady || unresolved === "deposit") return setOpen({ type: "add-funds" });
     setOpen(null);
     setStartOpen(true);
     // There is a key already, so there is nothing to explain first.
     if (hasDemoWallet && demoProvisionStep === "idle") setUp();
-  }, [isReady, hasDemoWallet, demoProvisionStep, setUp]);
+  }, [isReady, unresolved, hasDemoWallet, demoProvisionStep, setUp]);
 
   const { approveModule } = vault;
   const { refresh: reloadModels } = directory;
@@ -234,7 +288,6 @@ export function App() {
     setDetails("open");
   }, [setDetails]);
   const retry = useCallback((text: string) => composer.current?.draft(text), []);
-  const send = useCallback((text: string) => void sendMessage(text), [sendMessage]);
 
   // --- Commands of the menus -----------------------------------------------
 
@@ -249,7 +302,7 @@ export function App() {
         return startNew();
       case "find":
         setSidebar("open");
-        return requestAnimationFrame(() => search.current?.select());
+        return setFocusTarget("search");
       case "toggle-sidebar":
         return setSidebar(sidebar === "open" ? "closed" : "open");
       case "toggle-details":
@@ -259,7 +312,7 @@ export function App() {
         void settling.settle();
         if (activeChat) return setDetails("open");
         setSidebar("open");
-        return requestAnimationFrame(() => setPopover("purse"));
+        return setPopover("purse");
       case "export-chat":
         return activeChat && void save(fileName(activeChat.title, ".md"), chatAsMarkdown(activeChat));
       case "save-receipts":
@@ -267,7 +320,7 @@ export function App() {
       case "delete-chat":
         return activeChat && askToDelete(activeChat.id);
       case "select-model":
-        return selectModel(command.id);
+        return chooseModel(command.id);
     }
   };
   const latestRun = useRef(run);
@@ -325,6 +378,9 @@ export function App() {
                   <p className="num" data-tauri-drag-region>{modelName(lastModel)}{paid > 0 && ` · ${amount(paid)} USDC`}</p>
                 )}
               </div>
+              <button type="button" className="activity-link" aria-haspopup="dialog" onClick={() => viewActivity()}>
+                <Ic name="receipt" size={15} />Activity
+              </button>
               {activeChat && (
                 <Tool icon="details" label="Details" hint={shortcut("⌥⌘I")} pressed={details === "open"}
                   onClick={() => setDetails(details === "open" ? "closed" : "open")} />
@@ -334,22 +390,25 @@ export function App() {
               <Talk chatId={activeChat.id} messages={activeChat.messages} canRetry={!isStreaming}
                 onRetry={retry} onReceipt={showReceipt} onRemedy={remedy} />
             )}
-            <Composer ref={composer} chatId={activeChatId} canSend={chat.canSend} obstacle={obstacle} isSaved={chat.isSaved}
+            <Composer ref={composer} chatId={activeChatId} drafts={drafts} buyer={chat} obstacle={obstacle} isSaved={chat.isSaved}
+              hasPaymentPending={vault.pending !== null}
               isReplying={isStreaming && streamingChatId === activeChatId}
               modelName={selectedOffering && modelName(selectedOffering.offering.service_id)} isLoadingModels={directory.loading}
+              stale={directory.error !== null}
               effort={effort} isEncrypted={selectedOffering && selectedOffering.supportsE2ee}
               modelButton={modelButton} effortButton={effortButton}
               openPicker={popover === "models" || popover === "effort" ? popover : null}
-              onPicker={togglePopover} onSend={send} onStop={stopGeneration} onRemedy={remedy} />
+              onPicker={togglePopover} onReload={reloadModels} onStop={stopGeneration} onRemedy={remedy} />
           </main>
           {hasDetails && (
             <Details chat={activeChat} offerings={directory.offerings} telemetry={directory.telemetry} buyer={wallet.address}
-              lockedStroops={locked} receiptId={receiptId} settling={settling} onSaveReceipts={saveReceipts} />
+              lockedStroops={locked} receiptId={receiptId} settling={settling} onSaveReceipts={saveReceipts} onActivity={viewActivity} />
           )}
           {popover === "models" && (
             <ModelPicker anchor={modelButton} rows={rows} chosenId={selectedOffering?.id ?? null} sort={sort} setSort={setSort}
               isLoading={directory.loading} hasError={directory.error !== null} hasMessages={activeChat !== null}
-              onReload={() => void reloadModels()} onChoose={selectModel} onClose={closePopover} />
+              complete={directory.complete} rejected={directory.rejected.length}
+              onReload={() => void reloadModels()} onChoose={chooseModel} onClose={closePopover} />
           )}
           {popover === "effort" && (
             <EffortPicker anchor={effortButton} effort={chat.effort} onChoose={chat.setEffort} onClose={closePopover} />
@@ -365,14 +424,30 @@ export function App() {
         </div>
       )}
 
+      {open?.type === "activity" && (
+        <Activity start={open} chats={chats} buyer={wallet.active?.address ?? null} settling={settling}
+          error={vault.error} settleChannel={chat.settleChannel} onClose={closeSheet}
+          onOpen={(id, messageId) => {
+            closeSheet();
+            openChat(id);
+            if (messageId) setFocusTarget({ chatId: id, messageId });
+          }} />
+      )}
       {open?.type === "settings" && (
         <Settings tab={open.tab} setTab={(tab) => setOpen({ type: "settings", tab })} theme={theme} setTheme={setTheme}
           values={values} onChange={changeSetting}
-          address={wallet.address} money={money} isWalletReady={isReady} walletNote={walletNote} isWalletBusy={settling.isBlocked}
+          address={wallet.address} money={money} isWalletReady={isReady} walletNote={walletNote} isWalletBusy={settling.isBlocked || checkingWallet}
           onAdd={addFunds} onWithdraw={() => setOpen({ type: "withdraw" })} onShowSecret={() => void showSecret()}
           onDeleteWallet={() => void deleteWallet()}
+          onClearActivity={() => setOpen({ type: "clear-activity" })}
           requireE2ee={encryptedOnly === "on"} setRequireE2ee={(on) => setEncryptedOnly(on ? "on" : "off")}
           hasChats={chats.length > 0} onDeleteChats={() => setOpen({ type: "delete-chats" })} onClose={closeSheet} />
+      )}
+      {open?.type === "clear-activity" && (
+        <Question title="Clear request activity?" confirm="Clear" isBusy={settling.isBlocked}
+          text="Deletes local request summaries and any saved signed bills. Chats and channel records stay available. You can’t undo this."
+          onClose={() => setOpen({ type: "settings", tab: "privacy" })}
+          onConfirm={() => { void activity.clear(); setOpen({ type: "settings", tab: "privacy" }); }} />
       )}
       {open?.type === "add-funds" && wallet.address && (
         <AddFunds address={wallet.address} money={money} faucetUrl={STARCAST_CONFIG.manualFaucetUrl} error={vault.error} onClose={closeSheet} />
@@ -383,23 +458,26 @@ export function App() {
       )}
       {open?.type === "delete-chat" && (
         <Question title={`Delete “${chats.find(({ id }) => id === open.id)?.title ?? "this chat"}”?`} confirm="Delete"
-          text={`It’s removed from this ${isMac ? "Mac" : "computer"} with its receipts. You can’t undo this.`} onClose={closeSheet}
+          text={`It’s removed from this ${isMac ? "Mac" : "computer"}. Request activity stays until you clear it in Privacy. You can’t undo this.`} onClose={closeSheet}
           onConfirm={() => {
             deleteChat(open.id);
+            drafts.forget(open.id);
             closeSheet();
           }} />
       )}
       {open?.type === "delete-chats" && (
         <Question title={`Delete all ${chats.length} chats?`} confirm="Delete All" onClose={closeSheet}
-          text={`They’re removed from this ${isMac ? "Mac" : "computer"} with their receipts. You can’t undo this.`}
+          text={`They’re removed from this ${isMac ? "Mac" : "computer"}. Request activity stays until you clear it in Privacy. You can’t undo this.`}
           onConfirm={() => {
             for (const { id } of chats) deleteChat(id);
+            drafts.forget();
             closeSheet();
           }} />
       )}
       {open?.type === "delete-wallet" && (
-        <Question title="A seller still holds some of your balance" confirm="Delete Anyway" onClose={closeSheet}
-          text={`${short(locked)} USDC couldn’t be settled now. If you delete the wallet and haven’t kept its secret key, that money is lost.`}
+        <Question title={open.held === null ? "Couldn’t check pending payments" : "Some USDC is still reserved"}
+          confirm="Delete Anyway" onClose={closeSheet}
+          text={`${open.held === null ? "Some payments may still be open." : exact(open.held) + " USDC is still reserved."} Check Activity before deleting the wallet. You’ll need the secret key to access the funds again.`}
           onConfirm={() => void removeWallet()} />
       )}
       {open?.type === "notice" && (

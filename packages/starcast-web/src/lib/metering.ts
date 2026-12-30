@@ -124,6 +124,19 @@ export function maxBillableInputTokens(bodyBytes: number): number {
   return bodyBytes + TEMPLATE_TOKEN_ALLOWANCE;
 }
 
+/** The signer's upper bound, distinct from the seller's reserve heuristic. Any input might be a cache write. */
+export function maxTurnNanodollars(bodyBytes: number, maxOutputTokens: number, pricing: PricingNusd): bigint {
+  const input = maxBillableInputTokens(bodyBytes);
+  const bound = (price: TokenRates, tokens: number) =>
+    BigInt(tokens) * BigInt(Math.max(price.input, price.cache_read, price.cache_write)) +
+    BigInt(maxOutputTokens) * BigInt(price.output);
+  const threshold = pricing.long_context_threshold;
+  if (!pricing.long_context || !threshold || input <= threshold) return bound(pricing, input);
+  const short = bound(pricing, threshold);
+  const long = bound(pricing.long_context, input);
+  return short > long ? short : long;
+}
+
 export function nanodollarsToStroopsCeil(nusd: bigint): bigint {
   if (nusd < 0n) throw new RangeError(`Nanodollars cannot be negative: ${nusd}`);
   return (nusd + NUSD_PER_STROOP - 1n) / NUSD_PER_STROOP;

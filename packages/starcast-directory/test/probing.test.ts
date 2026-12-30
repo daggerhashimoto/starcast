@@ -44,7 +44,9 @@ async function stateFolder(t: TestContext): Promise<string> {
   return folder;
 }
 
-describe("probing", { concurrency: true }, () => {
+// Each scenario runs real sellers on the same event loop. Preserve parallel probes within
+// a scenario, without spending its response deadline on unrelated fixtures.
+describe("probing", () => {
   test("four hanging sellers with many offerings do not keep a fifth from being listed", async (t) => {
     const { directory, ledger, clock, publish, listed } = await startProbing(t, { timeoutMs: 600 });
     const hanging = [0, 1, 2, 3].map(() => new ScriptedSeller(ledger));
@@ -176,14 +178,17 @@ describe("probing", { concurrency: true }, () => {
     assert.deepEqual(before.map(({ status }) => status), ["listed", "suspended"]);
     assert.equal(account().lockedStroops, RESERVE);
     // No `close`: the file has to be right at any moment.
-    assert.deepEqual(await readdir(folder), ["state.json"]);
+    assert.deepEqual((await readdir(folder)).sort(), ["state.json", "state.json.writer"]);
     assert.equal((await stat(stateFile)).mode & 0o777, 0o600);
     assert.ok(!(await readFile(stateFile, "utf8")).includes("sig"), "no signed reserves in it");
 
+    // Simulate an isolated crash restore without asking the first writer to flush.
+    const restored = join(folder, "restored.json");
+    await writeFile(restored, await readFile(stateFile), { mode: 0o600 });
     const again = new DirectoryServer({
       chain: "stellar-testnet",
       shopper: options,
-      stateFile,
+      stateFile: restored,
       now: () => clock.now,
     });
     assert.deepEqual([good, bad].map((seller) => again.quality.get(seller.id, "model-a")), before);
@@ -192,6 +197,7 @@ describe("probing", { concurrency: true }, () => {
     ledger.sequence += 180;
     await again.reclaimChannels();
     assert.equal(account().lockedStroops, 0n);
+    await again.close();
   });
 
   test("telemetry says what the shopper found, also after an update from a version without it", async (t) => {
@@ -227,9 +233,12 @@ describe("probing", { concurrency: true }, () => {
       },
     );
 
+    await directory.close();
     const restart = async () => {
       const again = await startDirectory(t, { allowUnprobed: false, stateFile, now: () => clock.now });
-      return (await again.get("/v1/telemetry/quality")).offerings;
+      const rows = (await again.get("/v1/telemetry/quality")).offerings;
+      await again.directory.close();
+      return rows;
     };
     assert.deepEqual(await restart(), before.offerings);
     // The file as the version before this one wrote it.
@@ -250,6 +259,7 @@ describe("probing", { concurrency: true }, () => {
     await publish(seller, [offering("model-a")], await seller.listen(t));
     await directory.runDueProbes();
 
+    await directory.close();
     const plain = new DirectoryServer({ chain: "stellar-testnet", stateFile });
     await plain.listen();
     await plain.close();
@@ -259,6 +269,7 @@ describe("probing", { concurrency: true }, () => {
     ledger.sequence += 180;
     await again.reclaimChannels();
     assert.equal(ledger.getBuyer(options.identities[0]!.stellarAddress)!.lockedStroops, 0n);
+    await again.close();
   });
 
   test("a damaged state file stops the start instead of being replaced", async (t) => {

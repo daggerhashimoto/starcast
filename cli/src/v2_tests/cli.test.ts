@@ -470,6 +470,7 @@ test("the command line takes every option of proxy and vault", async () => {
   for (const word of ["proxy", "vault deposit", "approve-module", "revoke-module", "bump-nonce", "--secrets"]) assert.ok(help.text.includes(word), word);
   assert.equal(proxyHelp.code, 0);
   assert.match(proxyHelp.text, /--require-e2ee +Use only sellers that take end-to-end encrypted requests/);
+  assert.match(proxyHelp.text, /Always on with a profile/);
   assert.deepEqual([noDirectory.code, /--directory/.test(noDirectory.text)], [1, true], noDirectory.text);
   assert.deepEqual([noWallet.code, /no wallet yet/.test(noWallet.text)], [1, true], noWallet.text);
   assert.deepEqual([unknown.code, /no option --budget/.test(unknown.text)], [1, true], unknown.text);

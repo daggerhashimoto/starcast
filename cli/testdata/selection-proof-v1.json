@@ -1,0 +1,107 @@
+{
+  "note": "Synthetic offline demonstration. The seller signed a test receipt without making or authorizing a payment.",
+  "now_unix": 1798498815,
+  "selection": {
+    "schema": "starcast-selection-v1",
+    "network": "stellar-testnet",
+    "policy_version": 1,
+    "selection_id": "e34c6a66854848b99df3056a24194486",
+    "service_id": "Qwen/Qwen3-8B",
+    "protocol": "openai-chat",
+    "required": {
+      "tools": false,
+      "reasoning": false,
+      "encrypted": true,
+      "verified_tee": false
+    },
+    "workload": {
+      "total_input": 1000,
+      "cached_included": 0,
+      "cache_write": 0,
+      "output": 500
+    },
+    "sellers": [
+      {
+        "seller_id": "23e2a9d84bdd92ac2cb378e343c2ea207624a7e01556a3c869bfc42b2665b8ee",
+        "endpoint_mode": "tunnel",
+        "endpoint_url": null,
+        "processors": [
+          "seller",
+          "local"
+        ],
+        "offering": {
+          "service_id": "Qwen/Qwen3-8B",
+          "aliases": [
+            "starcast/local/Qwen/Qwen3-8B"
+          ],
+          "protocols": [
+            "openai-chat",
+            "openai-responses",
+            "anthropic-messages"
+          ],
+          "modality": "text",
+          "verification_tier": "community",
+          "context_length": 16384,
+          "max_output_tokens": 8192,
+          "pricing_nusd": {
+            "input": 80,
+            "cache_read": 10,
+            "cache_write": 80,
+            "output": 240,
+            "long_context_threshold": 0
+          },
+          "supports_tools": true,
+          "supports_reasoning": false,
+          "tee_attestation_url": null
+        }
+      }
+    ],
+    "max_output_tokens": 512,
+    "max_input_nusd_per_token": 80,
+    "max_output_nusd_per_token": 240,
+    "max_turn_stroops": "20000",
+    "daily_budget_stroops": "100000",
+    "expires_at_unix": 1798585210
+  },
+  "proof": {
+    "schema": "starcast-cli-receipts-v1",
+    "network": "stellar-testnet",
+    "receipts": [
+      {
+        "client": "curl",
+        "protocol": "openai-chat",
+        "selection_id": "e34c6a66854848b99df3056a24194486",
+        "receipt": {
+          "receipt_version": 1,
+          "request_id": "sct_e34c6a66854848b99df3056a24194486_curl_00000000000000",
+          "channel_id": "9898989898989898989898989898989898989898989898989898989898989898",
+          "seller_ed25519_pk": "23e2a9d84bdd92ac2cb378e343c2ea207624a7e01556a3c869bfc42b2665b8ee",
+          "service_id": "Qwen/Qwen3-8B",
+          "seq": "1",
+          "usage": {
+            "input_tokens": 18,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0,
+            "output_tokens": 5,
+            "reasoning_tokens": 0
+          },
+          "pricing_nusd": {
+            "input": 80,
+            "cache_read": 10,
+            "cache_write": 80,
+            "output": 240,
+            "long_context_threshold": 0
+          },
+          "turn_nusd": "2640",
+          "cumulative_nusd": "2640",
+          "cumulative_amount_stroops": "27",
+          "request_hash": "edededededededededededededededededededededededededededededededed",
+          "response_hash": "bdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbd",
+          "finish_reason": "stop",
+          "issued_at_unix": 1798498812,
+          "sig": "b582fa78125951b243f9ffe63d248541e848ee038536e2aa3965843b84f68d1672f9f22fb4588c8e38b479b34a70172e84227fa436d1a54e7ca84e73e21bd20b"
+        }
+      }
+    ]
+  }
+}

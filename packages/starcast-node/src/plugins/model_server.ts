@@ -7,6 +7,7 @@ import {
   type BuyerProtocol,
   type CanonicalInferRequest,
   type HardwareHint,
+  type JsonRecord,
   type OfferingSpec,
   type PluginEvent,
   type PricingNusd,
@@ -32,6 +33,8 @@ export interface OfferingConfig {
 }
 
 export interface ServerKind {
+  /** LM Studio uses the generic OpenAI adapter but has its own metadata endpoint. */
+  contextBackend?: "lmstudio";
   /** Path that answers 200 when the server is up. */
   healthPath: string;
   /** Prometheus metric that counts waiting requests, if the server has one. */
@@ -47,6 +50,32 @@ export interface ServerKind {
 }
 
 const DEFAULT_MAX_OUTPUT_TOKENS = 16_384;
+
+/** The active instance can have much less context than the model supports in principle. */
+export async function loadedContexts(
+  backend: string, baseUrl: string, get: (path: string) => Promise<JsonRecord>,
+): Promise<Map<string, number>> {
+  const limits = new Map<string, number>();
+  const ollama = backend === "ollama";
+  if ((!ollama && backend !== "lmstudio") || !/^(localhost|127(\.\d+){3}|\[::1\])$/.test(new URL(baseUrl).hostname)) {
+    return limits;
+  }
+  const reply = await get(ollama ? "/api/ps" : "/api/v0/models").catch(() => null);
+  const rows = ollama ? reply?.models : reply?.data;
+  if (!Array.isArray(rows)) return limits;
+  for (const row of rows) {
+    const id = ollama ? row?.name : row?.id;
+    const length = ollama ? row?.context_length : row?.loaded_context_length;
+    if (typeof id === "string" && Number.isSafeInteger(length) && length > 0) {
+      limits.set(id, Math.min(length, limits.get(id) ?? length));
+    }
+  }
+  return limits;
+}
+
+export function contextLimit(listed: number | undefined, loaded: number | undefined): number | undefined {
+  return listed && loaded ? Math.min(listed, loaded) : listed ?? loaded;
+}
 
 export class ModelServerPlugin implements SellerPlugin {
   constructor(
@@ -71,17 +100,25 @@ export class ModelServerPlugin implements SellerPlugin {
   }
 
   async offerings(): Promise<OfferingSpec[]> {
-    const contexts = this.kind.listsModels ? await this.#servedModels() : null;
-    const gpu = await this.#localGpu();
+    const [contexts, loaded, gpu] = await Promise.all([
+      this.kind.listsModels ? this.#servedModels() : null,
+      loadedContexts(this.kind.contextBackend ?? this.name, this.upstream.baseUrl, (path) => this.upstream.getJson(path)),
+      this.#localGpu(),
+    ]);
     return this.configs.flatMap((config): OfferingSpec[] => {
       const model = config.upstream_model ?? config.service_id;
       if (contexts && !contexts.has(model)) {
         console.error(`[starcast-node] ${this.name} does not serve ${model}, so it is not offered`);
         return [];
       }
-      const context = config.context_length ?? contexts?.get(model);
+      const reported = contextLimit(contexts?.get(model), loaded.get(model));
+      const context = config.context_length ?? reported;
       if (!context) {
         throw new Error(`Set context_length for ${config.service_id}: ${this.name} does not report it`);
+      }
+      if (reported && context > reported) {
+        console.error(`[starcast-node] ${config.service_id} needs ${context} context tokens but the server reports ${reported}. Offer withheld.`);
+        return [];
       }
       const hardware = config.hardware_hint ?? (gpu ? { gpu: gpu.name, vram_gb: gpu.totalGb } : null);
       return [
@@ -103,9 +140,9 @@ export class ModelServerPlugin implements SellerPlugin {
     });
   }
 
-  infer(request: CanonicalInferRequest, signal: AbortSignal): AsyncIterable<PluginEvent> {
+  infer(request: CanonicalInferRequest, signal: AbortSignal, context?: import("./provider_budget.js").ExpenseContext): AsyncIterable<PluginEvent> {
     const config = this.configs.find((c) => c.service_id === request.service_id);
-    return this.kind.run(this.upstream, request, config?.upstream_model ?? request.service_id, signal);
+    return this.kind.run(this.upstream.forAttempt(context), request, config?.upstream_model ?? request.service_id, signal);
   }
 
   /** Model names with their context length, where the server tells it. */

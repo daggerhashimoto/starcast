@@ -15,16 +15,18 @@ import {
   type SellerConnection,
   SellerResponseError,
   type SettlementAdapter,
+  type SettlementChain,
   SettlementError,
   type SignedOfferingManifest,
   type StreamEvent,
   type ToolSpec,
   type Usage,
   nanodollarsToStroopsCeil,
+  readRecord,
   totalInputTokens,
   turnCeilingNanodollars,
 } from "@starcast/protocol";
-import { type ProbeChannel, ProbeFunds } from "./probe_funds.js";
+import { type ProbeAccounting, type ProbeChannel, ProbeFunds, PROBE_RETENTION, readProbeAccounting } from "./probe_funds.js";
 import { type ProbeResult, UNREACHABLE } from "./quality.js";
 import { TunnelError } from "./tunnel_broker.js";
 
@@ -79,6 +81,8 @@ export class SellerBudgetError extends Error {
 export interface ShopperHooks {
   /** Puts `SecretShopper.state` on disk. A reserve is only sent out after that. */
   save: () => Promise<void>;
+  /** Recheck after asynchronous reads before initiating a close or refund. */
+  ownerActive?: () => boolean;
   log: (message: string) => void;
 }
 
@@ -188,6 +192,7 @@ class ProbeFailed extends Error {
 export class SecretShopper {
   readonly #limits: { maxTtftMs: number; minTokensPerSec: number; timeoutMs: number; maxReserve: bigint };
   readonly #funds: ProbeFunds;
+  #probes: ProbeAccounting[] = [];
   /** Channels of probes that are still running. */
   readonly #inUse = new Set<string>();
   /** By seller: since when it has refused the key in its manifest. A probe that gets through ends it. */
@@ -219,16 +224,44 @@ export class SecretShopper {
 
   /** Spending of today and open channels, as JSON for `restore`. */
   state(): unknown {
-    return this.#funds.state();
+    return { ...readRecord(this.#funds.state(), "funds"), probes: this.#probes, domain: this.options.ledger.domain };
   }
 
   restore(state: unknown): void {
+    const raw = readRecord(state, "shopper");
+    if (raw.domain !== undefined) {
+      const domain = readRecord(raw.domain, "domain");
+      const actual = this.options.ledger.domain;
+      if (domain.networkIdHex !== actual.networkIdHex || domain.channelsContractId !== actual.channelsContractId) {
+        throw new Error("Shopper state belongs to another network or contract");
+      }
+    }
     this.#funds.restore(state);
+    this.#probes = readProbeAccounting(raw.probes ?? []);
+  }
+
+  /** Operator-only metadata. Neither public API nor in-stream headers identify probes. */
+  probeExport(network: SettlementChain) {
+    return {
+      version: 1, network, contract: this.options.ledger.domain.channelsContractId, source: "directory_probe",
+      // A crash can leave the last voucher unknown. The probe's identity still matters.
+      channels: this.#probes,
+    };
+  }
+
+  lastProbe(sellerId: string, serviceId: string): string | null {
+    for (let i = this.#probes.length - 1; i >= 0; i--) {
+      const row = this.#probes[i]!;
+      if (row.seller_id === sellerId && row.service_id === serviceId && row.owed_stroops !== null) {
+        return row.owed_stroops;
+      }
+    }
+    return null;
   }
 
   /** Whether one probe of it would lock more than the shopper may. */
   isTooDear(offering: OfferingSpec): boolean {
-    return this.#reserveFor(offering) > this.#limits.maxReserve;
+    return this.reserveFor(offering) > this.#limits.maxReserve;
   }
 
   // --- Probing -------------------------------------------------------------
@@ -243,11 +276,23 @@ export class SecretShopper {
     offering: OfferingSpec,
   ): Promise<ProbeResult | "busy"> {
     const signal = AbortSignal.timeout(this.#limits.timeoutMs);
-    const { channel, held } = await this.#prepareChannel(manifest, offering, signal);
+    const { channel, held, observation } = await this.#prepareChannel(manifest, offering, signal);
     /** The seller will not close a channel in which a receipt stays unpaid. */
     let refusedBill = false;
     try {
       const buy = async (request: ProbeRequest): Promise<Reply> => {
+        // The reserve already recorded the first attempt. Checkpoint each subsequent turn
+        // before dispatch so a restart retains the previous checked receipt count.
+        if (observation.successful_requests > 0) {
+          observation.attempts++;
+          try {
+            await this.hooks.save();
+          } catch (err) {
+            observation.attempts--;
+            throw new ShopperError(`The next probe attempt could not be recorded: ${errorText(err)}`);
+          }
+        }
+        signal.throwIfAborted();
         // On an open channel nothing but the reply can take time, so the wait for its head counts.
         const startedAt = performance.now();
         const full: CanonicalInferRequest = {
@@ -257,12 +302,15 @@ export class SecretShopper {
           max_output_tokens: Math.min(MAX_OUTPUT_TOKENS, offering.max_output_tokens),
         };
         const events = await channel.infer(connection, full, offering.pricing_nusd, signal);
-        return collect(events, startedAt, request, offering);
+        const reply = await collect(events, startedAt, request, offering);
+        observation.successful_requests++;
+        return reply;
       };
       const result = await unlessAborted(this.#test(buy, offering), signal);
       this.#keyRefusedSince.delete(held.sellerId);
       return result;
     } catch (err) {
+      if (err instanceof ShopperError) throw err;
       const detail = errorText(err);
       if (err instanceof ReceiptError) {
         refusedBill = true;
@@ -277,7 +325,10 @@ export class SecretShopper {
       return { ...UNREACHABLE, timedOut, detail };
     } finally {
       held.owedStroops = channel.voucher?.cumulativeAmountStroops ?? 0n;
-      if (!refusedBill && !signal.aborted) await this.#close(connection, channel, held, signal);
+      observation.owed_stroops = held.owedStroops.toString();
+      if (!refusedBill && !signal.aborted && this.hooks.ownerActive?.() !== false) {
+        await this.#close(connection, channel, held, signal);
+      }
       this.#inUse.delete(held.channelIdHex);
       await this.#save();
     }
@@ -364,7 +415,7 @@ export class SecretShopper {
   // --- Channels ------------------------------------------------------------
 
   /** Enough for every turn of a probe, whatever its replies turn out to cost. */
-  #reserveFor(offering: OfferingSpec): bigint {
+  reserveFor(offering: OfferingSpec): bigint {
     const references = this.options.references?.[offering.service_id] ?? [];
     const bodyBytes = references.reduce(
       (most, { prompt }) => Math.max(most, jsonBytes(prompt) + BODY_OVERHEAD_BYTES),
@@ -380,8 +431,8 @@ export class SecretShopper {
     manifest: SignedOfferingManifest,
     offering: OfferingSpec,
     signal: AbortSignal,
-  ): Promise<{ channel: BuyerChannel; held: ProbeChannel }> {
-    const reserve = this.#reserveFor(offering);
+  ): Promise<{ channel: BuyerChannel; held: ProbeChannel; observation: ProbeAccounting }> {
+    const reserve = this.reserveFor(offering);
     if (reserve > this.#limits.maxReserve) {
       throw new ShopperError(`${offering.service_id} costs more to probe than the shopper may spend`);
     }
@@ -438,14 +489,22 @@ export class SecretShopper {
     };
     this.#funds.lock(held);
     this.#inUse.add(held.channelIdHex);
+    const observation: ProbeAccounting = {
+      channel_id: held.channelIdHex, seller_id: sellerId, service_id: offering.service_id,
+      started_at_unix: Math.floor((this.options.now ?? Date.now)() / 1000),
+      attempts: 1, successful_requests: 0, owed_stroops: null,
+    };
+    this.#probes.push(observation);
+    if (this.#probes.length > PROBE_RETENTION) this.#probes.shift();
     try {
       await this.hooks.save();
     } catch (err) {
       this.#funds.release(held, 0n);
       this.#inUse.delete(held.channelIdHex);
+      this.#probes = this.#probes.filter((row) => row !== observation);
       throw new ShopperError(`The channel could not be put on record: ${errorText(err)}`);
     }
-    return { channel, held };
+    return { channel, held, observation };
   }
 
   /** What does not work out here is left to `reclaim`. */
@@ -506,8 +565,9 @@ export class SecretShopper {
 
   async #reclaimOne(held: ProbeChannel): Promise<void> {
     const open = await this.#look(held);
+    if (!open || this.hooks.ownerActive?.() === false) return;
     const account = this.options.refunds?.(held.buyer);
-    if (!open || !account?.requestClose || !account.finalizeTimeoutClose) return;
+    if (!account?.requestClose || !account.finalizeTimeoutClose) return;
     const { record, ledger } = open;
     if (record.status === "active" && ledger <= record.expiryLedger) {
       await account.requestClose(held.channelIdHex);

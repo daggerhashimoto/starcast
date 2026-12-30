@@ -700,7 +700,6 @@ async function rawError(market: Market, request: SellerRequest) {
 
 test("a restarted node has a new key, says so, and goes on with the same channel", async (t) => {
   const folder = await mkdtemp(join(tmpdir(), "starcast-node-"));
-  t.after(() => rm(folder, { recursive: true }));
   const market = await startMarket(t, { node: { store: new FileChannelStore(folder) } });
   const { ledger, node, seller, model, connection, discovery, directoryUrl, clock } = market;
   /** Undefined while the node is not connected. */
@@ -725,6 +724,7 @@ test("a restarted node has a new key, says so, and goes on with the same channel
   });
   await restarted.start();
   t.after(() => restarted.stop({ settle: false, drainMs: 0 }));
+  t.after(() => rm(folder, { recursive: true }));
   await waitFor(async () => ![undefined, oldKey].includes(await keyOnSale()), "the new manifest is published");
   const newKey = await keyOnSale();
 

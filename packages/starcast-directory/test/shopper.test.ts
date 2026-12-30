@@ -33,7 +33,8 @@ async function reclaimAll(shopper: SecretShopper, ledger: InMemoryLedger): Promi
   await shopper.reclaim();
 }
 
-describe("the secret shopper", { concurrency: true }, () => {
+// These tests measure real deadlines, including the gap between individual responses.
+describe("the secret shopper", () => {
   test("each probe opens a channel of its own and closes it at the end", async () => {
     const { ledger, shopper, seller, probe, account } = setup();
     for (let i = 0; i < 2; i++) assert.equal((await probe()).failure, null);
@@ -229,7 +230,8 @@ describe("the secret shopper", { concurrency: true }, () => {
     fails = false;
     await probe();
     assert.equal(saved[0], 0, "written before the first request");
-    assert.equal(saved.length, 2, "and once more when the channel is closed");
+    assert.ok(saved[1]! > 0, "the first checked turn was recorded before the next attempt");
+    assert.equal(saved.length, 3, "and once more when the channel is closed");
   });
 
   test("probes that run side by side do not promise the same money twice", async () => {
@@ -245,6 +247,21 @@ describe("the secret shopper", { concurrency: true }, () => {
     assert.equal(outcomes.filter((outcome) => outcome === "ShopperError").length, 1);
     assert.equal(outcomes.filter((outcome) => typeof outcome === "object" && outcome.failure === null).length, 1);
   });
+});
+
+test("a failed checkpoint stops the next probe turn without losing the previous receipt", async () => {
+  let writes = 0;
+  const { shopper, seller, probe, account } = setup({}, {
+    save: async () => { if (++writes === 2) throw new Error("disk full"); },
+    log: () => {},
+  });
+  await assert.rejects(probe(), (err) => err instanceof ShopperError && /disk full/.test(err.message));
+  assert.equal(seller.requests.length, 1);
+  const [row] = shopper.probeExport("stellar-testnet").channels;
+  assert.equal(row!.attempts, 1);
+  assert.equal(row!.successful_requests, 1);
+  assert.ok(BigInt(row!.owed_stroops!) > 0n);
+  assert.equal(account().lockedStroops, 0n);
 });
 
 test("reasoning that was streamed may be billed as output, but is no part of the speed", async () => {

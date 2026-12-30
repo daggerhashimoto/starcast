@@ -980,9 +980,12 @@ test("a call needs its header and what reads the answer, or neither", async () =
 // Refusals and hashes
 // ---------------------------------------------------------------------------
 
+// Short decimal strings can occur by chance inside ciphertext or its base64 encoding.
+// Scan for the entire test price on the wire, including encoded metadata.
+const PRIVATE_RATES = { ...PRICING, input: 217_381, output: 1_013_817 };
 const SECRET_SELLER: SellerOptions = {
   e2ee: true,
-  offering: { service_id: MARKS.model, aliases: ["qwen3-32b"], pricing_nusd: { ...PRICING, input: 217, output: 1_013 } },
+  offering: { service_id: MARKS.model, aliases: ["qwen3-32b"], pricing_nusd: PRIVATE_RATES },
 };
 /** Loses the bill of the first reply, so that the seller asks for it the next time. */
 const losesFirstBill = (_: unknown, n: number) => ({ deltas: say("7391"), loseReceipt: n === 1 });
@@ -998,7 +1001,8 @@ function sealedRefusals(market: Market, op: string): string[] {
   }
   // Only the answers: a buyer's own voucher says "usage_hash".
   const seen = everythingIn(refused.map((tap) => ({ ...tap, request: { headers: {}, body: "" } })));
-  for (const mark of [MARKS.model, "217", "1013", "receipt\"", "response_hash", "usage", "reserved_stroops"]) {
+  for (const mark of [MARKS.model, String(PRIVATE_RATES.input), String(PRIVATE_RATES.output),
+    "receipt\"", "response_hash", "usage", "reserved_stroops"]) {
     assert.ok(!seen.includes(mark), `${mark} shows in a refusal of ${op}`);
   }
   return refused.map(({ response }) => `${response.status} ${JSON.parse(response.body).error.code}`);
@@ -1020,7 +1024,7 @@ test("a refused request does not show the unpaid receipts, prices or reserves th
   await until(() => seller.paidStroops > 0n && seller.receipts.length === 2, "both turns are billed");
   assert.deepEqual(sealedRefusals(market, "infer"), ["402 voucher_required"]);
 
-  seller.offering = { ...seller.offering, pricing_nusd: { ...PRICING, input: 217, output: 1_013, cache_read: 21 } };
+  seller.offering = { ...seller.offering, pricing_nusd: { ...PRIVATE_RATES, cache_read: 21 } };
   assert.equal(await read(await router.infer(REQUEST)), "7391");
   assert.deepEqual(sealedRefusals(market, "infer"), ["402 voucher_required", "409 price_changed"]);
 

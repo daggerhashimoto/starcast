@@ -31,6 +31,12 @@ const USAGE = `Usage: starcast-directory [options]
   --allow-unprobed              List sellers without testing them first
   --allow-local-endpoints       Accept direct sellers on local hosts (development only)
   --state-file <path>           Keeps test results and open test channels across restarts
+  --history-file <path>         Bounded signed publication history, separate from private state
+  --require-state               Refuse startup if the state file is missing
+  --initialize-state            Write validated local state and exit without opening a port or probing
+  --probe-export <path>         Private JSON export of recent probes, including interrupted attempts
+  --replicate-to <path>         Publish a short-lived catalog for local read replicas
+  --read-replica <path>         Read-only discovery worker on the same host, no funded identities
   --cors-origins <origins>      Web apps that may call this server from a browser, such as
                                 https://app.example.com. Separated by commas, or repeated. Can also be
                                 set as STARCAST_CORS_ORIGINS
@@ -105,6 +111,12 @@ async function main(): Promise<void> {
       "deposits-contract": { type: "string" },
       "fallback-rpc-url": { type: "string", multiple: true, default: [] },
       "state-file": { type: "string" },
+      "history-file": { type: "string" },
+      "require-state": { type: "boolean", default: false },
+      "initialize-state": { type: "boolean", default: false },
+      "probe-export": { type: "string" },
+      "replicate-to": { type: "string" },
+      "read-replica": { type: "string" },
       "max-daily-stroops-per-seller": { type: "string" },
       "max-daily-stroops": { type: "string" },
       references: { type: "string" },
@@ -130,6 +142,9 @@ async function main(): Promise<void> {
 
   let shopper: ShopperOptions | undefined;
   if (secrets.length > 0) {
+    if (!values["state-file"]) throw new Error("Funded probes require --state-file");
+    const passphrase = chain === "stellar-testnet" ? "Test SDF Network ; September 2015" : "Public Global Stellar Network ; September 2015";
+    if (values["network-passphrase"] !== passphrase) throw new Error("Probe network and directory chain disagree");
     const stroops = (flag: "max-daily-stroops-per-seller" | "max-daily-stroops") =>
       optional(values[flag], (v) => readDecimal(v, `--${flag}`, MAX_I128));
     const perSeller = stroops("max-daily-stroops-per-seller");
@@ -172,16 +187,26 @@ async function main(): Promise<void> {
     ...(values["public-url"] ? { publicUrl: values["public-url"] } : {}),
     ...(shopper ? { shopper } : {}),
     ...(values["state-file"] ? { stateFile: values["state-file"] } : {}),
+    historyFile: values["history-file"],
+    requireState: values["require-state"],
+    ...(values["probe-export"] ? { probeExportFile: values["probe-export"] } : {}),
+    replicateTo: values["replicate-to"],
+    readReplica: values["read-replica"],
     ...(testnetFaucet ? { testnetFaucet } : {}),
     ...(trustedIpHeader ? { trustedIpHeader } : {}),
   });
   const port = Number(values.port);
   if (!Number.isInteger(port) || port < 0 || port > 65_535) throw new Error("--port must be 0 to 65535");
+  if (values["initialize-state"]) {
+    await directory.initializeState();
+    log("Offline state initialized. No probes were started");
+    return;
+  }
   log(`Listening on ${await directory.listen(port, values.host)}`);
   if (testnetFaucet && !trustedIpHeader) {
     log("The faucet limits the IPs that connect. Behind a proxy that is one for all: set --trusted-ip-header");
   }
-  if (!shopper) {
+  if (!shopper && !values["read-replica"]) {
     log(
       values["allow-unprobed"]
         ? "Sellers are listed without being tested"

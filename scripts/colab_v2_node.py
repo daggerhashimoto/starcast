@@ -173,7 +173,9 @@ def node_cmd():
     return [os.path.join(node_bin_dir(), "node"), cli, "--config", in_run_dir("config.json")]
 
 def spawn_node():
-    spawn("node", node_cmd(), {**node_env(), "STARCAST_NODE_SECRET_FILE": CFG["secret_path"]})
+    if not CFG.get("publication_confirmed"):
+        raise RuntimeError("Publication needs --publish --confirm-rights")
+    spawn("node", node_cmd() + ["--publish", "--confirm-rights"], {**node_env(), "STARCAST_NODE_SECRET_FILE": CFG["secret_path"]})
 
 os.makedirs(CFG["run_dir"], mode=0o700, exist_ok=True)
 os.chmod(CFG["run_dir"], 0o700)
@@ -415,6 +417,7 @@ def remote_settings(args: argparse.Namespace) -> Dict[str, Any]:
         "node_sha256": NODE_SHA256,
         "node_grace_sec": NODE_GRACE_SEC,
         "node_config": build_node_config(args),
+        "publication_confirmed": args.publish and args.confirm_rights,
         "model": args.model,
         "display_model": args.display_model,
         "vllm_url": "http://127.0.0.1:8000",
@@ -720,6 +723,8 @@ def print_summary(args: argparse.Namespace, seller: Dict[str, str], row: Dict[st
 
 
 def cmd_launch(args: argparse.Namespace) -> int:
+    if not (args.publish and args.confirm_rights):
+        raise SystemExit("Review the model, pricing, distribution rights and GPU costs before using --publish --confirm-rights.")
     secret = resolve_seller_secret(args)
     settings = remote_settings(args)
     colab = colab_cli.require()
@@ -823,6 +828,8 @@ def build_parser() -> argparse.ArgumentParser:
     action.add_argument("--status", action="store_true", help="Show the Colab session and what the directory lists, and exit")
     action.add_argument("--stop", action="store_true", help="Let the node settle its channels, stop the VM, and exit")
     action.add_argument("--no-supervise", action="store_true", help="Exit once the offering is listed")
+    p.add_argument("--publish", action="store_true", help="Start a GPU and publish the chosen listing")
+    p.add_argument("--confirm-rights", action="store_true", help="Confirm distribution rights and accept the GPU cost")
 
     p.add_argument("-s", "--session", default=DEFAULT_SESSION, help="Colab session name")
     p.add_argument("--gpu", default=DEFAULT_GPU, choices=COLAB_GPUS, help="Colab GPU")

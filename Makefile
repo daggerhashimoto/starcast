@@ -21,12 +21,12 @@ ML_TESTS := test_mpp_wire test_bedrock_relay_server test_relay_upstreams test_fi
 install = { [ -d node_modules ] || npm ci --no-audit --no-fund; }
 
 .PHONY: check-all check-rust check-wasm check-packages check-web check-web-browser check-cli check-ml \
-        check-scripts check-desktop build-packages clean
+        check-scripts check-market check-market-browser check-desktop build-packages web-test-dependencies clean
 
 # Some suites wait for real servers and time out on a busy machine, so `-j` changes nothing.
 .NOTPARALLEL:
 
-check-all: check-rust check-packages check-web check-cli check-ml check-scripts
+check-all: check-rust check-packages check-web check-cli check-ml check-scripts check-market
 	@echo "All offline checks passed."
 
 # The contracts are compiled before the tests. Those that run the compiled ones would be skipped otherwise.
@@ -49,15 +49,27 @@ check-packages:
 build-packages:
 	@set -e; for name in $(PACKAGES); do (cd "packages/$$name" && $(install) && npm run build); done
 
-# Its tests compare it with the source of the protocol package.
-check-web:
+# The web tests compile the protocol and the seller's setup command from source.
+# npm runs prepare on the seller's linked dependencies. Install those first on a fresh checkout.
+web-test-dependencies:
 	cd packages/starcast-protocol && $(install)
-	cd packages/starcast-web && $(install) && npm run typecheck && npm run build && npm test
+	cd packages/starcast-directory && $(install)
+	cd packages/starcast-node && $(install)
+	cd packages/starcast-web && $(install)
+
+check-web: web-test-dependencies
+	cd packages/starcast-web && npm run typecheck && npm run build && npm test
 
 # Needs Chromium: `cd packages/starcast-web && npx playwright install chromium`.
-check-web-browser:
-	cd packages/starcast-protocol && $(install)
-	cd packages/starcast-web && $(install) && npm run test:browser
+check-web-browser: web-test-dependencies
+	cd packages/starcast-web && npm run test:browser
+
+# One profile crosses the production web client, CLI, two sellers and the directory.
+# Run separately so UI-only checks do not have to build every service.
+check-market-browser: build-packages web-test-dependencies
+	cd cli && $(install) && npm run build && npm run build:tests
+	cd packages/starcast-web && npm run build && node test/build.mjs
+	node --test scripts/market_browser.test.mjs
 
 # One of its tests compares it with the built protocol package.
 check-cli:
@@ -71,6 +83,15 @@ check-ml:
 check-scripts: build-packages
 	"$(PY)" -m py_compile scripts/*.py
 	"$(PY)" -m unittest scripts/test_v2_scripts.py
+
+# Local services only. Replays the seller task pack and checks Testnet operations and rollout controls.
+check-market: build-packages
+	cd cli && $(install) && npm run build
+	node scripts/rehearse_sellers.mjs
+	node --test packages/starcast-directory/test/owner_replica.integration.mjs
+	node --test --test-concurrency=1 infra/shims/phala-shim.test.mjs
+	node --test --test-concurrency=1 infra/*.test.mjs
+	node --test --test-concurrency=1 experiments/operations/*.test.mjs
 
 # Needs what Tauri needs on this system, and up to 3 GB for the build. `make clean` frees it.
 check-desktop:

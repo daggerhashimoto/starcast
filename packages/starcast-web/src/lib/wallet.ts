@@ -108,7 +108,7 @@ export class DemoWalletStore implements WalletStore {
     try {
       this.storage.setItem(DEMO_WALLET_ITEM, claimed);
     } catch (cause) {
-      throw new WalletError("storage_blocked", "This browser does not let the page keep a demo wallet", { cause });
+      throw new WalletError("storage_blocked", "This browser blocked wallet storage. Allow site data to save a demo wallet.", { cause });
     }
     if (claimed === own) return this.#activate(seed);
     seed.fill(0);
@@ -134,7 +134,7 @@ export class DemoWalletStore implements WalletStore {
     try {
       return this.storage.getItem(DEMO_WALLET_ITEM);
     } catch (cause) {
-      throw new WalletError("storage_blocked", "This browser does not let the page read its storage", { cause });
+      throw new WalletError("storage_blocked", "This browser blocked access to your saved wallet. Check your site data settings.", { cause });
     }
   }
 
@@ -212,7 +212,7 @@ async function allowed<T>(work: Promise<T>): Promise<T> {
   try {
     return await work;
   } catch (cause) {
-    throw new WalletError("storage_blocked", "This browser does not let the page keep a demo wallet", { cause });
+    throw new WalletError("storage_blocked", "This browser blocked wallet storage. Allow site data to save a demo wallet.", { cause });
   }
 }
 
@@ -231,15 +231,15 @@ export async function connectFreighter(
   const freighter = await load();
   const { isConnected } = await freighter.isConnected();
   if (!isConnected) {
-    throw new WalletError("not_installed", "Freighter was not found. Install the extension and load the page again.");
+    throw new WalletError("not_installed", "Can’t find Freighter. Install or enable the extension, then reload this page.");
   }
   const { address, error } = await freighter.requestAccess();
   if (error || !isAccount(address)) {
-    throw new WalletError("rejected", error?.message ?? "Freighter did not give access to an account");
+    throw new WalletError("rejected", error?.message ?? "Freighter didn’t share an account. Reconnect to try again.");
   }
   const network = await freighter.getNetwork();
   if (network.error || network.networkPassphrase !== networkPassphrase) {
-    throw new WalletError("wrong_network", "Freighter is on another network. Switch it to Testnet and connect again.");
+    throw new WalletError("wrong_network", "Switch Freighter to Stellar Testnet and reconnect.");
   }
   return {
     mode: "freighter",
@@ -248,10 +248,10 @@ export async function connectFreighter(
     async signTransaction(xdr) {
       const signed = await freighter.signTransaction(xdr, { networkPassphrase, address });
       if (signed.error || !signed.signedTxXdr) {
-        throw new WalletError("rejected", signed.error?.message ?? "Freighter did not sign the transaction");
+        throw new WalletError("rejected", signed.error?.message ?? "Freighter didn’t sign the transaction.");
       }
       if (signed.signerAddress && signed.signerAddress !== address) {
-        throw new WalletError("wrong_account", "Freighter signed with another account. Connect it again.");
+        throw new WalletError("wrong_account", "Freighter signed with a different account. Reconnect the original account.");
       }
       return signed.signedTxXdr;
     },
@@ -297,6 +297,13 @@ export async function authorizeSession(ledger: StarcastLedger, wallet: ActiveWal
   if (!isApproved) await ledger.approveModule(wallet);
 }
 
+/** A repeat attempt must stop before key rotation or another faucet request. */
+function checkPreviousDeposit(ledger: StarcastLedger, buyer: string): void {
+  if (ledger.transfers?.list(buyer).some(row => row.move === "deposit")) {
+    throw new LedgerError("unconfirmed", "Check the previous deposit in Wallet before continuing setup.");
+  }
+}
+
 /** Deposits USDC, and makes sure that it can be spent afterwards. */
 export async function depositAndAuthorize(
   ledger: StarcastLedger,
@@ -304,6 +311,7 @@ export async function depositAndAuthorize(
   stroops: bigint,
   onStep: (step: "depositing" | "approving") => void = () => {},
 ): Promise<void> {
+  checkPreviousDeposit(ledger, wallet.address);
   const [account, isApproved] = await Promise.all([
     ledger.getBuyer(wallet.address),
     ledger.isModuleApproved(wallet.address),
@@ -379,6 +387,7 @@ export async function provisionDemoWallet(options: ProvisionOptions): Promise<Pr
   signal?.throwIfAborted();
   const { address } = wallet;
   onWallet(wallet);
+  checkPreviousDeposit(ledger, address);
 
   /** Horizon shows a payment a moment after it was made. */
   const waitForBalances = async (isThere: (b: Awaited<ReturnType<StarcastLedger["getBalances"]>>) => boolean) => {
@@ -398,7 +407,7 @@ export async function provisionDemoWallet(options: ProvisionOptions): Promise<Pr
     const response = await fetch(`${config.friendbotUrl}/?addr=${encodeURIComponent(address)}`).catch(() => null);
     balances = response?.ok ? await waitForBalances((b) => b.exists) : await ledger.getBalances(address);
     if (!balances.exists) {
-      throw new LedgerError("friendbot_failed", "Friendbot did not fund the new account. Try again in a moment.", true);
+      throw new LedgerError("friendbot_failed", "Stellar’s Friendbot couldn’t add test XLM. Try again shortly.", true);
     }
   }
   if (balances.usdcStroops === null) {
@@ -416,7 +425,7 @@ export async function provisionDemoWallet(options: ProvisionOptions): Promise<Pr
       onStep("faucet");
       const outcome = await directory.requestTestnetUsdc(address);
       if (outcome.status === "sent" || outcome.status === "pending") balances = await waitForBalances(hasEnough);
-      reason = "message" in outcome ? outcome.message : "The wallet has too little USDC";
+      reason = "message" in outcome ? outcome.message : "The wallet needs more test USDC.";
     }
     if (!hasEnough(balances)) {
       onStep("needs_manual_faucet");

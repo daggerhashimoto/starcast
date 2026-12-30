@@ -1,0 +1,159 @@
+/* The profile is public. Port, terminal commands and private files belong to the guides below. */
+.developer-page .configurator { margin-bottom: 32px; }
+.developer-page .configurator fieldset { padding: 0; min-width: 0; border: 0; }
+.profile-head, .profile-actions, .tool-links, .profile-ready, .developer-guide-bar, .tool-address, .developer-links {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; min-width: 0;
+}
+.profile-head { justify-content: space-between; border-bottom: 1px solid var(--line); padding: 0 20px; }
+.developer-page .tool-tabs { margin-left: -8px; }
+.developer-page .tool-tabs button { min-height: 34px; }
+.profile-actions { justify-content: space-between; gap: 4px 24px; }
+.tool-requirement, .profile-ready p, .tool-address label { display: inline-flex; align-items: center; gap: 7px; }
+.tool-requirement { font-size: var(--t2); color: var(--sub); }
+.tool-requirement svg, .profile-ready svg, .profile-ready .text-link { color: var(--accent); }
+
+.developer-page .configurator-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1.65fr) minmax(336px, 1fr);
+  padding: 0;
+}
+.tool-route, .tool-export { min-width: 0; padding: 22px; }
+.tool-export { border-left: 1px solid var(--line); }
+.tool-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.tool-fields > *, .key-limits label { display: grid; min-width: 0; gap: 6px; color: var(--sub); font-size: var(--t2); }
+.seller-choice { display: flex; align-items: center; min-width: 0; gap: 4px; }
+.seller-choice .select-shell { flex: 1; }
+.tool-fields .select-shell select, .tool-fields .input-shell, .developer-page .token-fields input { background: var(--bg); }
+.developer-page .input-shell:has([aria-invalid="true"]) { border-color: var(--warning); }
+.tool-fields input, .tool-address input, .key-limits input { min-width: 0; width: 100%; }
+.tool-fields select:disabled { opacity: 1; color: var(--muted); background: var(--side); }
+.tool-choice { margin: 12px 0; }
+.tool-choice p, .tool-export p, .proof-import > p { font-size: var(--t2); color: var(--muted); }
+.tool-choice p:first-child { color: var(--sub); }
+.tool-links { gap: 10px; }
+.tool-links .text-link { font-size: var(--t2); }
+.tool-route .flags { margin: 0; border-top: 1px solid var(--line); }
+.tool-route .flags summary { width: 100%; justify-content: space-between; color: var(--sub); min-height: 42px; }
+.tool-route .flags[open] { padding-bottom: 12px; }
+.developer-page .workload { margin: 12px 0 0; padding: 0; border: 0; }
+.developer-page .workload h2 { font-size: var(--t4); }
+.developer-page .token-fields label { align-items: end; }
+.developer-page .token-fields input:focus { border-color: var(--accent); }
+.extra-seller { display: flex; gap: 10px; align-items: center; font: var(--t2)/1.5 var(--mono); min-height: 38px; cursor: pointer; overflow-wrap: anywhere; }
+.extra-seller input { flex: none; width: 16px; height: 16px; accent-color: var(--accent); }
+.extra-seller input:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.profile-estimate { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 4px 10px; font-size: var(--t2); color: var(--sub); margin: 18px 0; }
+.profile-estimate strong { font-size: var(--t4); font-weight: var(--medium); color: var(--text); }
+.tool-export .btn { width: 100%; min-height: 44px; }
+.tool-export > p { margin-top: 10px; text-align: center; }
+.profile-ready { justify-content: space-between; padding: 14px 22px; border-top: 1px solid var(--line); }
+.profile-ready p { font-size: var(--t2); }
+.profile-ready .text-link { min-height: 32px; }
+
+.developer-guide-bar { justify-content: space-between; margin-bottom: 24px; }
+.developer-guides.segmented { display: inline-grid; grid-template-columns: repeat(4, auto); max-width: 100%; scroll-margin-top: 18px; }
+.segmented.developer-guides button { min-height: 36px; }
+.tool-endpoint { min-width: 0; color: var(--muted); font-size: var(--t2); }
+.tool-address label { color: var(--sub); }
+.tool-address .input-shell { width: 90px; min-height: 36px; padding-inline: 9px; }
+.tool-address input { font-family: var(--mono); }
+.tool-endpoint .mono { color: var(--accent); }
+#port-error { flex-basis: 100%; }
+.developer-page .flags + p, .proof-import, .developer-page .notice, .developer-page .cursor-config { margin-top: 14px; }
+.developer-page .flags + p { margin-bottom: 8px; }
+.developer-page .notice:has(+ .flags) { margin-bottom: 14px; }
+.developer-page .flags summary:hover { color: var(--accent); }
+.developer-page .buyer-setup .flags { margin-top: 8px; }
+.developer-page .buyer-setup .flags summary { min-height: 38px; font-weight: var(--medium); }
+.developer-page .buyer-setup .flags[open] summary { color: var(--accent); }
+.developer-page .buyer-setup .flags + .command { margin-top: 8px; }
+.developer-page .buyer-setup .flags .segmented { margin-bottom: 12px; }
+.developer-page .buyer-setup p, .developer-section p, .developer-section .flags p { max-width: 75ch; }
+.proof-import { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 12px 18px; padding: 16px; background: var(--surface); border-radius: var(--r1); }
+.proof-import > :nth-child(n + 3) { grid-column: 1 / -1; min-width: 0; margin-top: 0; }
+.import-file.btn { position: relative; justify-self: start; cursor: pointer; }
+.import-file input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+.import-file input::file-selector-button { cursor: pointer; }
+.import-file:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 3px; }
+.import-file:has(:disabled), .import-file :disabled { cursor: progress; }
+.proof-import strong { color: var(--accent); }
+.proof-import [role="status"] { overflow-wrap: anywhere; }
+.developer-links { margin-top: 8px; gap: 4px 18px; }
+.developer-links .text-link { color: var(--accent); font-size: var(--t2); min-height: 32px; }
+.developer-section > h2 { font-size: 18px; line-height: 24px; letter-spacing: -.024em; }
+.developer-section > h2 + p { margin: 4px 0 14px; }
+.developer-section .flags { border-top: 1px solid var(--line); padding-top: 6px; margin-top: 6px; }
+.developer-section .flags:first-of-type { margin-top: 20px; }
+.developer-section .flags[open] { padding-bottom: 16px; }
+.developer-section .flags summary { width: 100%; justify-content: space-between; min-height: 40px; padding-right: 4px; font-weight: var(--medium); color: var(--text); }
+.developer-section .flags p:first-of-type { margin-top: 6px; }
+.developer-section .flags h3 { color: var(--text); margin-top: 20px; }
+.developer-section .flags h3 + p { margin-top: 4px; }
+.developer-section .extra-seller { width: fit-content; margin-block: 4px; font: inherit; cursor: pointer; }
+.developer-section .data-list { font-size: var(--t2); max-width: 760px; margin: 16px 0; color: var(--text); }
+.developer-section .data-list dt { flex-shrink: 0; }
+.developer-note, .sdk-evidence p, .diagnosis-result p { margin-block: 9px; font-size: var(--t2); color: var(--muted); }
+.sdk-evidence strong { color: var(--text); font-weight: var(--medium); }
+.developer-page .sdk-evidence { margin-block: 0 14px; }
+.developer-page .sdk-evidence p { margin: 0 0 5px; }
+.key-limits { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: end; gap: 12px; max-width: 720px; margin-top: 16px; }
+.diagnosis-import .text-link { justify-self: start; }
+.diagnosis-result { border-top: 1px solid var(--line); margin-top: 8px; padding-top: 16px; min-width: 0; }
+.diagnosis-result ul { margin-top: 8px; list-style: disc; padding-left: 18px; color: var(--sub); }
+.diagnosis-result li + li { margin-top: 6px; }
+.tested-profiles { margin-top: 12px; border-top: 1px solid var(--line); padding-top: 10px; }
+.tested-profiles summary { cursor: pointer; padding-block: 6px; color: var(--text); }
+.tested-profiles li button { display: block; min-height: 40px; text-align: start; white-space: normal; overflow-wrap: anywhere; }
+
+@media (max-width: 1030px) {
+  .tool-route, .tool-export { padding: 16px; }
+  .developer-guide-bar { gap: 16px; }
+  .profile-actions { gap: 8px; }
+  .tool-links { gap: 6px; }
+}
+@media (max-width: 896px) {
+  .profile-head { padding: 0; gap: 0; }
+  .developer-page .tool-tabs { width: 100%; padding-inline: 10px; margin-left: 0; }
+  .developer-page .tool-tabs button { flex: auto; }
+  .profile-actions { width: 100%; padding: 2px 8px 2px 14px; }
+}
+@media (max-width: 850px) {
+  .developer-page .configurator-body { display: block; }
+  .tool-route { padding-bottom: 6px; }
+  .tool-export { border: 0; border-top: 1px solid var(--line); }
+  .profile-estimate { margin-block: 12px; }
+}
+@media (max-width: 790px) {
+  .developer-page .configurator { margin-bottom: 24px; }
+  .developer-page .tool-tabs button { min-height: 42px; }
+  .developer-page .buyer-setup .flags summary { min-height: 42px; }
+  .developer-links .text-link { min-height: 40px; }
+  .proof-import { grid-template-columns: minmax(0, 1fr); }
+  .import-file.btn { min-height: 44px; }
+}
+@media (max-width: 600px) {
+  .developer-page .tool-tabs { padding: 6px; }
+  .proof-import { padding: 14px; }
+  .import-file.btn { width: 100%; white-space: normal; }
+  .tool-route .tool-fields { grid-template-columns: minmax(0, 1fr); }
+  .tool-fields { gap: 10px; }
+  .tool-fields .input-shell { padding-inline: 8px; font-size: var(--t1); gap: 4px; }
+  .tool-route, .profile-ready, .tool-export { padding-inline: 14px; }
+  .tool-choice { margin-block: 6px 10px; }
+  .tool-links .text-link { min-height: 40px; }
+  .tool-endpoint .mono { font-size: var(--t1); }
+  .developer-guides.segmented { width: 100%; }
+  .segmented.developer-guides button { min-height: 42px; padding-inline: 5px; white-space: normal; }
+  .developer-section .data-list > div { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .developer-section .data-list dd { text-align: left; }
+  .key-limits { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .key-limits label:first-child { grid-column: 1 / -1; }
+}
+@media (max-width: 374px) {
+  .developer-guides.segmented { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .profile-actions { gap: 2px; padding-right: 4px; }
+  .tool-requirement, .tool-links .text-link { font-size: var(--t1); gap: 4px; }
+  .tool-links { gap: 0; }
+  .profile-estimate { font-size: var(--t1); gap: 4px; }
+  .profile-estimate strong { font-size: var(--t3); }
+}

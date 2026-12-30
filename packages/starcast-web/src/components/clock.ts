@@ -1,4 +1,32 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { manifestExpiresAt } from "../lib/manifest.js";
+import type { DirectoryOffering } from "../lib/directory.js";
+
+/** Refresh a displayed price at expiry, even between directory polls. */
+export function useOfferTime(offers: readonly DirectoryOffering[]): number {
+  const [revision, update] = useState(0);
+  const { now, next } = useMemo(() => {
+    const now = Date.now();
+    let next = Infinity;
+    for (const item of offers) {
+      const expiry = manifestExpiresAt(item.manifest) * 1_000;
+      if (expiry > now && expiry < next) next = expiry;
+    }
+    return { now, next };
+  }, [offers, revision]);
+  useEffect(() => {
+    if (next === Infinity) return;
+    let timer: number;
+    const tick = () => {
+      const remaining = next - Date.now();
+      if (remaining <= 0) update(n => n + 1);
+      else timer = window.setTimeout(tick, Math.min(remaining, 2_147_483_647));
+    };
+    tick();
+    return () => window.clearTimeout(timer);
+  }, [next]);
+  return now;
+}
 
 /** The time, again every `everyMs`. Use it in the smallest component that shows a time. */
 export function useNow(everyMs: number, active = true): number {

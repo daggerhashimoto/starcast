@@ -1,4 +1,4 @@
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useState, useSyncExternalStore } from "react";
 import { shorten } from "../components/format.js";
 import { CopyButton } from "../components/ui.js";
 import type { SettingValues } from "./bridge.js";
@@ -6,6 +6,7 @@ import { isMac } from "./host.js";
 import { type Drawing, Ic } from "./icons.js";
 import { exact } from "./money.js";
 import { Sheet, Switch } from "./parts.js";
+import { services } from "./services.js";
 import { THEMES, type Theme } from "./theme.js";
 import type { MoneyHook } from "./useMoney.js";
 
@@ -41,6 +42,7 @@ interface SettingsProps {
   setRequireE2ee: (required: boolean) => void;
   hasChats: boolean;
   onDeleteChats: () => void;
+  onClearActivity: () => void;
   onClose: () => void;
 }
 
@@ -81,7 +83,7 @@ function General({ theme, setTheme, values, onChange }: SettingsProps) {
   // The system may refuse. The switch goes back then, and this says why.
   const [refused, setRefused] = useState<keyof SettingValues | null>(null);
   const toggle = (key: keyof SettingValues, name: string, note?: string) => (
-    <Line name={name} {...(refused === key ? { note: "Your system didn’t allow it" } : note ? { note } : {})}>
+    <Line name={name} {...(refused === key ? { note: "Your system blocked this change" } : note ? { note } : {})}>
       <Switch label={name} checked={values?.[key] ?? false} disabled={!values} onChange={(checked) => {
         setRefused(null);
         void onChange({ [key]: checked }).then((now) => setRefused(now?.[key] === checked ? null : key));
@@ -106,25 +108,25 @@ function General({ theme, setTheme, values, onChange }: SettingsProps) {
 
 function WalletPane({ address, money, isWalletReady, walletNote, isWalletBusy, ...props }: SettingsProps) {
   if (!address) {
-    return <div className="group"><Line name="No wallet yet" note="Starcast makes one when you set it up"><button type="button" className="btn" onClick={props.onAdd}>Set Up…</button></Line></div>;
+    return <div className="group"><Line name="No wallet yet" note="Set up Starcast to create one"><button type="button" className="btn" onClick={props.onAdd}>Set Up…</button></Line></div>;
   }
   const { balance, held, kept } = money;
   const notes = [
-    held > 0n && `${exact(held)} USDC more is held for open chats`,
-    kept > 0n && `${exact(kept)} USDC is withdrawn`,
+    held > 0n && `${exact(held)} USDC reserved for open chats`,
+    kept > 0n && `${exact(kept)} USDC kept in your wallet`,
   ].filter(Boolean).join(". ");
   return (
     <>
       <div className="group">
         <Line name="Balance" {...(notes ? { note: notes } : {})}><b className="num">{balance === null ? "–" : exact(balance)} USDC</b></Line>
         <Line name="Address"><span className="mono muted" title={address}>{shorten(address, 8, 8)}</span><CopyButton value={address} label="address" text /></Line>
-        <Line name="Move money">
+        <Line name="Move USDC">
           <button type="button" className="btn" onClick={props.onAdd}>Add Funds…</button>
           <button type="button" className="btn" disabled={!isWalletReady || (balance === 0n && kept === 0n)} onClick={props.onWithdraw}>Withdraw…</button>
         </Line>
       </div>
       <div className="group">
-        <Line name="Secret key" note="Anyone who has it can spend your balance"><button type="button" className="btn" onClick={props.onShowSecret}>Show…</button></Line>
+        <Line name="Secret key" note="This key controls your wallet. Keep a private backup."><button type="button" className="btn" onClick={props.onShowSecret}>Show…</button></Line>
         <Line name="Delete this wallet" {...(walletNote ? { note: walletNote } : {})}>
           <button type="button" className="btn red" disabled={isWalletBusy} onClick={props.onDeleteWallet}>Delete…</button>
         </Line>
@@ -133,15 +135,40 @@ function WalletPane({ address, money, isWalletReady, walletNote, isWalletBusy, .
   );
 }
 
-function Privacy({ requireE2ee, setRequireE2ee, hasChats, onDeleteChats }: SettingsProps) {
+function Privacy({ requireE2ee, setRequireE2ee, hasChats, onDeleteChats, onClearActivity, isWalletBusy }: SettingsProps) {
+  const { activity } = services();
+  const { entries, keepProof, unreadable, saved } = useSyncExternalStore(activity.subscribe, activity.getSnapshot);
+  const [changing, setChanging] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  async function saveProof(keep: boolean) {
+    setChanging(true);
+    await activity.keepProof(keep);
+    setChanging(false);
+    setRemoving(false);
+  }
   return (
     <div className="group">
-      <Line name="Only use encrypted sellers" note="Only the GPU that answers can read your chats">
-        <Switch label="Only use encrypted sellers" checked={requireE2ee} onChange={setRequireE2ee} />
+      <Line name="Require encrypted chats" note="Only use models that support encryption.">
+        <Switch label="Require encrypted chats" checked={requireE2ee} onChange={setRequireE2ee} />
       </Line>
-      <Line name={`Chats are stored on this ${isMac ? "Mac" : "computer"} only`} note="They are stored as plain text, not encrypted">
+      <Line name="Chat history" note={`Manage chats saved on this ${isMac ? "Mac" : "computer"}.`}>
         <button type="button" className="btn red" disabled={!hasChats} onClick={onDeleteChats}>Delete All Chats…</button>
       </Line>
+      <Line name="Keep signed bills" note="Turning this off removes saved signatures and keeps bill summaries.">
+        <Switch label="Keep signed bills" checked={keepProof} disabled={isWalletBusy || changing || removing} onChange={keep => {
+          if (!keep && entries.some(entry => entry.receipt)) setRemoving(true);
+          else void saveProof(keep);
+        }} />
+      </Line>
+      {removing && <Line name="Remove all saved signatures?" note="You can’t recover them from the summaries.">
+        <button type="button" className="btn" onClick={() => setRemoving(false)}>Cancel</button>
+        <button type="button" className="btn red" disabled={changing || isWalletBusy} onClick={() => void saveProof(false)}>Remove Signatures</button>
+      </Line>}
+      <Line name="Request activity" note="Save up to 750 requests on this computer. Clearing activity keeps your chats and payment channels.">
+        <button type="button" className="btn red" disabled={isWalletBusy || changing || (!entries.length && !unreadable && saved)}
+          onClick={onClearActivity}>Clear Activity…</button>
+      </Line>
+      {!saved && <div className="line warn" role="alert">Some activity changes couldn’t be saved.</div>}
     </div>
   );
 }

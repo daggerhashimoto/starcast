@@ -25,6 +25,7 @@ import { DirectoryServer } from "@starcast/directory";
 import { redactSecrets } from "@starcast/protocol";
 import { Keypair, Networks, type Transaction, TransactionBuilder } from "@stellar/stellar-sdk";
 import { StarcastNode, type StarcastNodeOptions, readNodeConfig } from "../src/index.js";
+import { manage } from "../src/manage.js";
 import {
   type Ask,
   type Machine,
@@ -68,6 +69,14 @@ async function startServer(t: TestContext, handler: Handler): Promise<string> {
     for await (const chunk of request) body += chunk;
     const reply = await handler(request.url!, body, request);
     const [status, json] = Array.isArray(reply) ? [reply[0] as number, {}] : [reply === undefined ? 404 : 200, reply];
+    if (request.url === "/v1/chat/completions" && reply === undefined) {
+      const text = body.includes("fee(14)") ? "28" : "ORBIT";
+      const chunks = [{ choices: [{ delta: { content: text }, finish_reason: "stop" }] },
+        { choices: [], usage: { prompt_tokens: 10, completion_tokens: 1 } }];
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.end(chunks.map((item) => `data: ${JSON.stringify(item)}\n\n`).join("") + "data: [DONE]\n\n");
+      return;
+    }
     response.writeHead(status, { "content-type": "application/json" });
     response.end(typeof json === "string" ? json : JSON.stringify(json ?? {}));
   });
@@ -148,15 +157,22 @@ async function sell(t: TestContext, args: string[], change: Partial<SellOptions>
 }
 
 /** `cli/src/v2_tests/init_sell.test.ts` holds the same example, so both commands write the same file. */
-const goldenConfig = (plugin: object) => ({
+const goldenConfig = (plugin: object, backend = "ollama") => {
+  const { offerings: [first] } = plugin as { offerings: { service_id: string; context_length?: number }[] };
+  const reported = backend === "vllm" ? 32_768 : backend === "sglang" ? 24_576 : backend === "lmstudio" ? 8_192 : null;
+  return {
   directory_url: "https://directory.0ai.run",
   chain: "stellar-testnet",
   channels_contract: CHANNELS,
   deposits_contract: DEPOSITS,
   rpc_url: "https://soroban-testnet.stellar.org",
   endpoint: { mode: "tunnel" },
-  plugins: [plugin],
-});
+  policy: { max_concurrent_turns: 1, max_open_channels: 12, min_reserve_stroops: "100000" },
+  onboarding: { version: 1, source: "local", backend, seller_address: null, reported_context: reported },
+  plugins: [{ ...plugin, offerings: [{ ...first, aliases: [`starcast/local/${first!.service_id}`],
+    supports_tools: false, context_length: first!.context_length ?? reported, max_output_tokens: 4096 }] }],
+  };
+};
 const pricing_nusd = { input: 100, cache_read: 20, cache_write: 100, output: 400 };
 
 test("finds every model server that answers, and waits for none that does not", async (t) => {
@@ -215,12 +231,45 @@ const cases = {
   },
 };
 
+for (const backend of ["ollama", "lmstudio"] as const) {
+  test(`${backend}: loaded context bounds drafts, qualification and the returning seller`, async (t) => {
+    const { handler, plugin } = cases[backend];
+    const model = plugin.offerings[0]!.service_id;
+    let loaded = 2048, inference = 0;
+    const base = await startServer(t, (path, body, request) => {
+      if (path === "/api/ps") return { models: [{ name: "other", context_length: 512 }, { name: model, context_length: loaded }] };
+      if (path === "/api/v0/models") return { data: [{ id: model, loaded_context_length: loaded, max_context_length: 40_960 }] };
+      if (path === "/v1/chat/completions") inference++;
+      return handler(path, body, request);
+    }) + "/v1";
+    const probe = { baseUrls: { ...nobody, [backend]: base } };
+    const found = await sell(t, ["--discover", "--json"], { probe });
+    assert.equal(JSON.parse(found.out).servers[0].models[0].reported_context, 2048);
+    const args = ["--backend", backend, "--model", model, "--base-url", base, "--max-output", "512"];
+    for (const action of [["--dry-run"], ["--test-local", "--confirm-rights"]]) {
+      await assert.rejects(sell(t, [...args, "--context-length", "4096", ...action]), /reported limit of 2048/);
+    }
+    const draft = await sell(t, [...args, "--context-length", "1024", "--json"]);
+    assert.equal(JSON.parse(draft.out).reported_context, 2048);
+    assert.equal(JSON.parse(draft.out).offer.context_length, 1024);
+    const saved = await sell(t, [...args, "--context-length", "1024", "--write-only"]);
+    const options = readNodeConfig(saved.config, Keypair.random().secret());
+    const offers = () => options.plugins[0]!.offerings();
+    assert.equal((await offers())[0]?.context_length, 1024);
+    loaded = 768;
+    assert.deepEqual(await offers(), [], "do not resume an oversized offer or silently change its terms");
+    loaded = 2048;
+    assert.equal((await offers())[0]?.context_length, 1024);
+    assert.equal(inference, 0);
+  });
+}
+
 for (const [backend, { handler, plugin, context }] of Object.entries(cases)) {
   test(`${backend}: writes a config that the node accepts and can sell from`, async (t) => {
     const base_url = `${await startServer(t, handler)}/v1`;
     const result = await sell(t, ["--write-only"], { probe: { baseUrls: { ...nobody, [backend]: base_url } } });
     assert.equal(result.code, 0, result.out);
-    assert.deepEqual(result.config, goldenConfig({ ...plugin, base_url }));
+    assert.deepEqual(result.config, goldenConfig({ ...plugin, base_url }, backend));
     assert.equal(result.served.length, 0);
 
     const options = readNodeConfig(result.config, Keypair.random().secret());
@@ -259,6 +308,7 @@ test("an API is sold with its key in the environment, and never at a guessed pri
       offerings: [
         {
           service_id: "gpt-oss-120b",
+          aliases: [], supports_tools: false, max_output_tokens: 4096,
           pricing_nusd: { input: 150, cache_read: 30, cache_write: 150, output: 600 },
           context_length: 131_072,
         },
@@ -457,13 +507,20 @@ test("a Testnet account gets XLM and a USDC trustline, each only if it is missin
 
   const down = await startServer(t, (path) => (path.startsWith("/accounts/") ? undefined : [503]));
   await assert.rejects(prepare(down), /Friendbot answered HTTP 503/);
+  const blocked = await startServer(t, () => ({ sequence: "4", balances: [
+    { asset_type: "native", balance: "20.0" },
+    { asset_code: "USDC", asset_issuer: USDC_ISSUER, is_authorized: false },
+  ] }));
+  await assert.rejects(prepare(blocked), /not authorized/);
+  await assert.rejects(prepare(await startServer(t, () => ({ balances: [{ asset_type: "native", balance: "0.0000000" }] }))), /XLM/);
+  await assert.rejects(prepare(await startServer(t, () => ({ account_id: Keypair.random().publicKey() }))), /another settlement account/);
 });
 
 test("an account that cannot be paid stops the start, but not --write-only", async (t) => {
   const probe = { baseUrls: { ...nobody, ollama: `${await startServer(t, ollama)}/v1` } };
   const down = await startServer(t, () => [500]);
   const env = { STARCAST_HORIZON_URL: down, STARCAST_FRIENDBOT_URL: down };
-  const started = await sell(t, [], { probe, env });
+  const started = await sell(t, ["--publish", "--confirm-rights"], { probe, env });
   assert.deepEqual([started.code, started.served.length], [1, 0]);
   assert.match(started.out, /not ready to be paid yet: Horizon answered HTTP 500[^]*Nothing was started/);
   assert.equal((await sell(t, ["--write-only"], { probe, env })).code, 0);
@@ -512,7 +569,7 @@ test("Mainnet is kept apart: its own key, and never by accident", async (t) => {
   const key = (name: string) => readFileSync(join(node, name), "utf8").trim();
   const config = () => readFileSync(join(node, "config.json"), "utf8");
   const testnet = await run(["--write-only"]);
-  assert.match(testnet.out, /^Start it with: starcast-node sell$/m);
+  assert.match(testnet.out, /^Start it with: starcast-node sell --publish --confirm-rights$/m);
   const testnetKey = key("seller.secret");
 
   const mainnet = ["--chain", "stellar-mainnet"];
@@ -523,7 +580,7 @@ test("Mainnet is kept apart: its own key, and never by accident", async (t) => {
     ...["--deposits-contract", DEPOSITS, "--rpc-url", "https://rpc.example.com"],
   ];
   const made = await run([...mainnet, ...network, "--write-only"]);
-  assert.match(made.out, /^Start it with: starcast-node sell --chain stellar-mainnet$/m);
+  assert.match(made.out, /^Start it with: starcast-node sell --chain stellar-mainnet --publish --confirm-rights$/m);
   assert.match(made.out, /Mainnet has a key of its own now\..*--secret-out .*seller\.secret$/m);
   assert.notEqual(key("seller-mainnet.secret"), testnetKey);
   assert.equal(key("seller.secret"), testnetKey);
@@ -544,7 +601,7 @@ test("Mainnet is kept apart: its own key, and never by accident", async (t) => {
   assert.equal(config(), written);
 
   for (const [args, change] of [[[], { ask: answer("yes") }], [mainnet, {}]] as [string[], Partial<SellOptions>][]) {
-    const started = await run(args, change);
+    const started = await run([...args, "--publish", "--confirm-rights"], change);
     assert.deepEqual([started.code, started.served.length], [0, 1], started.out);
     assert.match(started.out, /key from .*seller-mainnet\.secret\)[^]*as it was[^]*\| Chain stellar-mainnet \| Model qwen3:8b \|/);
     assert.equal(started.served[0]!.settlement.chain, "stellar-mainnet");
@@ -564,7 +621,7 @@ test("the commands that sell prints work with any path", async (t) => {
   const { out, paths } = await sell(t, ["--write-only"], { probe }, dir);
   const command = /^Start it with: (.+)$/m.exec(out)![1]!;
   const words = execFileSync("sh", ["-c", `for word in ${command}; do printf '%s\\n' "$word"; done`], { encoding: "utf8" });
-  const expected = ["starcast-node", "sell", "--config-out", paths.config, "--secret-out", paths.secret];
+  const expected = ["starcast-node", "sell", "--config-out", paths.config, "--secret-out", paths.secret, "--publish", "--confirm-rights"];
   assert.deepEqual(words.trimEnd().split("\n"), expected);
 });
 
@@ -606,7 +663,7 @@ test("sell starts the node and says when the directory lists it", async (t) => {
     await directory.close();
   });
   const base = `${await startServer(t, ollama)}/v1`;
-  const result = await sell(t, ["--backend", "ollama", "--base-url", base, "--directory", directoryUrl], {
+  const result = await sell(t, ["--backend", "ollama", "--base-url", base, "--directory", directoryUrl, "--publish", "--confirm-rights"], {
     log: (line) => lines.push(line),
     serve: async (options) => {
       node = new StarcastNode(options);
@@ -626,7 +683,7 @@ test("sell starts the node and says when the directory lists it", async (t) => {
   assert.equal(offerings[0].offering.service_id, "qwen3:8b");
   assert.match(offerings[0].manifest.encryption_x25519_pk, /^[0-9a-f]{64}$/);
 
-  const gone = await sell(t, ["--backend", "ollama", "--base-url", base], { log: (line) => lines.push(line) });
+  const gone = await sell(t, ["--backend", "ollama", "--base-url", base, "--publish", "--confirm-rights"], { log: (line) => lines.push(line) });
   assert.equal(gone.served.length, 1);
 });
 
@@ -635,9 +692,65 @@ test("a model server that went away since the last run is not started", async (t
   const base = `${await startServer(t, (...args) => (isUp ? ollama(...args) : [503]))}/v1`;
   const first = await sell(t, ["--write-only", "--backend", "ollama", "--base-url", base]);
   isUp = false;
-  const second = await sell(t, [], {}, first.dir);
+  const second = await sell(t, ["--publish", "--confirm-rights"], {}, first.dir);
   assert.deepEqual([second.code, second.served.length], [1, 0]);
+  assert.deepEqual(second.ledger.calls, []);
   assert.match(second.out, /the ollama server does not answer[^]*nothing to sell/);
+});
+
+test("saved long-context prices must agree before local checks, account setup or publication", async (t) => {
+  let modelCalls = 0;
+  const base = await startServer(t, (...args) => { modelCalls++; return ollama(...args); });
+  const first = await sell(t, ["--backend", "ollama", "--base-url", base + "/v1", "--write-only",
+    "--context-length", "4096", "--long-threshold", "2048", "--long-in", "200", "--long-out", "800",
+    "--long-read", "40", "--long-write", "200"]);
+  const offer = first.config.plugins[0].offerings[0];
+  const reviewed = offer.pricing_nusd;
+  const rates = join(first.dir, "rates.json");
+  const ledger = await startLedger(t);
+  const env = { HOME: home, STARCAST_NODE_SECRET_FILE: first.paths.secret,
+    STARCAST_HORIZON_URL: ledger.url, STARCAST_FRIENDBOT_URL: ledger.url };
+  const run = async (action: string, ...args: string[]) => {
+    const lines: string[] = [];
+    await manage([action, "--config", first.paths.config, ...args], env, line => lines.push(line));
+    return JSON.parse(lines[0]!);
+  };
+  const check = (...args: string[]) => new Promise<{ code: number; text: string }>(resolve => {
+    const entry = fileURLToPath(new URL("../src/cli.js", import.meta.url));
+    execFile(process.execPath, [entry, "--config", first.paths.config, "--check", ...args], { env }, (err, stdout, stderr) =>
+      resolve({ code: err ? Number(err.code) : 0, text: stdout + stderr }));
+  });
+  const apply = ["--service", offer.service_id, "--rates", rates, "--apply"];
+  writeFileSync(rates, JSON.stringify({ ...reviewed, long_context: { ...reviewed.long_context, cache_write: 201 } }));
+  await run("price", ...apply);
+  assert.deepEqual((await run("status")).price_conflicts, [offer.service_id]);
+  modelCalls = 0;
+  const denied = await check();
+  assert.equal(denied.code, 1);
+  assert.match(denied.text, /Saved rates differ.*manage price/);
+  await assert.rejects(sell(t, ["--publish", "--confirm-rights"], { env }, first.dir), /Saved rates differ/);
+  assert.equal(modelCalls, 0);
+  assert.deepEqual(ledger.calls, []);
+  writeFileSync(rates, JSON.stringify(reviewed));
+  await run("price", ...apply);
+  assert.deepEqual((await run("status")).price_conflicts, []);
+  assert.equal((await check()).code, 0);
+  const result = await check("--json");
+  assert.equal(result.code, 0);
+  const report = JSON.parse(result.text);
+  assert.equal(report.operation, "seller_check");
+  assert.equal(report.version, 1);
+  assert.equal(report.chain, first.config.chain);
+  assert.equal(report.channels_contract, first.config.channels_contract);
+  assert.equal(report.seller, Keypair.fromSecret(readFileSync(first.paths.secret, "utf8").trim()).publicKey());
+  assert.equal(report.plugins[0].health.ok, true);
+  assert.deepEqual(report.plugins[0].offerings[0].pricing_nusd, reviewed);
+  assert.deepEqual(ledger.calls, []);
+  const started = await sell(t, ["--publish", "--confirm-rights"], { env }, first.dir);
+  assert.equal(started.code, 0);
+  assert.equal(started.served.length, 1);
+  assert.deepEqual(started.served[0]!.reviewedPrices?.get(offer.service_id), reviewed);
+  assert.equal(ledger.transactions.length, 1);
 });
 
 test("the command line: sell --write-only, init, and the old options", async (t) => {
@@ -781,4 +894,59 @@ test("no command repeats a secret key that was pasted in the wrong place", async
     assert.match(system.text, /S…/);
     assertNoSecret(system.text, "a system error");
   }
+});
+
+test("a draft and discovery never start inference, publish, touch a wallet or include private settings", async (t) => {
+  const calls: string[] = [];
+  const url = await startServer(t, (...args) => { calls.push(args[0]); return ollama(...args); });
+  const base = url + "/v1";
+  const probe = { baseUrls: { ...nobody, ollama: base } };
+  const listing = await sell(t, ["--discover", "--json"], { probe });
+  assert.equal(JSON.parse(listing.out).servers[0].models[0].service_id, "qwen3:8b");
+  const options = ["--chain", "stellar-testnet", "--backend", "ollama", "--source", "local", "--base-url", base,
+    "--model", "qwen3:8b", "--price-in", "80", "--price-out", "240", "--cache-read", "16", "--cache-write", "80",
+    "--long-threshold", "2048", "--long-in", "160", "--long-out", "480", "--long-read", "32", "--long-write", "160",
+    "--context-length", "4096", "--max-output", "512", "--concurrency", "2", "--max-channels", "8",
+    "--min-reserve", "120000", "--tools", "--json"];
+  const draft = await sell(t, options, { probe });
+  const row = JSON.parse(draft.out);
+  assert.equal(row.kind, "seller_plan");
+  assert.equal(row.offer.pricing_nusd.long_context.output, 480);
+  assert.equal(row.offer.max_output_tokens, 512);
+  assert.deepEqual(row.policy, { max_open_channels: 8, max_concurrent_turns: 2, min_reserve_stroops: "120000" });
+  assert.deepEqual([row.published, row.paid_probe, row.tests.length], [false, false, 0]);
+  assert.equal(calls.filter(path => path.endsWith("chat/completions")).length, 0);
+  for (const result of [listing, draft]) {
+    assert.doesNotMatch(result.out, /base_url|127\.0\.0\.1|secret|headers|api_key|data_dir/);
+    assert.equal(result.config, null);
+    assert.equal(existsSync(result.paths.secret), false);
+    assert.equal(result.served.length, 0);
+    assert.deepEqual(result.ledger.calls, []);
+  }
+  await assert.rejects(sell(t, [...options, "--test-local"]), /--confirm-rights/);
+  await assert.rejects(sell(t, ["--publish"]), /--confirm-rights/);
+  await assert.rejects(sell(t, ["--publish", "--dry-run", "--confirm-rights"]), /one seller operation/);
+  const local = await sell(t, [...options, "--test-local", "--confirm-rights"], { probe });
+  const result = JSON.parse(local.out);
+  assert.deepEqual(result.offer, row.offer);
+  assert.equal(result.tests[0].passed, true);
+  assert.equal(result.tests[0].tools, "failed");
+  assert.equal(local.served.length, 0);
+  assert.equal(local.config, null);
+  assert.equal(existsSync(local.paths.secret), false);
+  assert.deepEqual(local.ledger.calls, []);
+});
+
+test("a hosted plan makes no remote discovery requests and cannot start a public or operator-paid local test", async (t) => {
+  const args = ["--backend", "openai-compat", "--source", "hosted", "--provider", "example",
+    "--base-url", "https://api.example.com/v1", "--model", "Example-1", "--context-length", "8192",
+    "--price-in", "200", "--price-out", "600", "--api-key-env", "UNSET_OPERATOR_TEST_KEY"];
+  const draft = await sell(t, [...args, "--json"]);
+  assert.equal(JSON.parse(draft.out).offer.processor, "example");
+  assert.doesNotMatch(draft.out, /example\.com|UNSET_OPERATOR_TEST_KEY/);
+  const base = (await startServer(t, api)) + "/v1";
+  const local = ["--backend", "openai-compat", "--source", "hosted", "--base-url", base,
+    "--model", "Example-1", "--context-length", "8192", "--price-in", "200", "--price-out", "600", "--confirm-rights"];
+  await assert.rejects(sell(t, [...local, "--publish"]), /Hosted API/);
+  await assert.rejects(sell(t, [...local, "--test-local"]), /Hosted API/);
 });

@@ -1,0 +1,14 @@
+.transfer-review {
+  box-sizing: border-box; position: fixed; inset: 0; margin: auto;
+  width: min(430px, calc(100% - 28px)); max-height: calc(100% - 36px); overflow: auto;
+  border: 1px solid var(--line-strong); border-radius: 16px; padding: clamp(16px, 4vw, 24px);
+  background: var(--surface, var(--menu)); color: var(--text); line-height: 1.5;
+  box-shadow: 0 18px 70px rgb(0 0 0 / .22);
+}
+.transfer-review::backdrop { background: rgb(0 0 0 / .56); }
+.transfer-review h2 { font-size: 19px; font-weight: 550; letter-spacing: -.02em; }
+.transfer-review p { margin: 12px 0 16px; font-size: 14px; color: var(--sub); }
+.transfer-review dt { color: var(--muted); font-size: 13px; margin-top: 12px; }
+.transfer-review dd { margin: 2px 0; font: 13px/1.45 ui-monospace, monospace; overflow-wrap: anywhere; user-select: all; }
+.transfer-review > div { display: flex; gap: 10px; justify-content: flex-end; flex-wrap: wrap; margin-top: 20px; }
+.transfer-review > div .btn { min-height: 40px; }

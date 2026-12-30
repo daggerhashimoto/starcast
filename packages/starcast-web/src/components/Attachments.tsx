@@ -30,7 +30,7 @@ export function FileChips({ files, remove }: { files: readonly Attachment[]; rem
   ));
 }
 
-export const SEARCH_PAUSED = "Web search paused while files are attached so file contents aren’t sent to search";
+export const SEARCH_PAUSED = "Web search is paused while this chat includes files.";
 
 /** What waits to be sent, what was refused, and who will read it. */
 export function FileTray({ chat }: { chat: V2ChatHook }) {
@@ -54,13 +54,7 @@ export function FileTray({ chat }: { chat: V2ChatHook }) {
           <button type="button" className="file-remove" aria-label="Dismiss" onClick={chat.dismissFileProblems}><Icon name="close" size={11} /></button>
         </div>
       )}
-      {isPaused ? <p className="file-note warning" role="status"><Icon name="globe" size={13} />{SEARCH_PAUSED}.</p> : files.length > 0 && (
-        <p className="file-note">
-          {chat.usesRelay ? "Read in this browser, then sent with your message. The relay can read them." :
-            chat.e2eeActive ? "Read in this browser, then encrypted for the seller with your message." :
-            "Read in this browser, then sent with your message as plaintext."}
-        </p>
-      )}
+      {isPaused && <p className="file-note" role="status"><Icon name="globe" size={13} />{SEARCH_PAUSED}</p>}
     </>
   );
 }

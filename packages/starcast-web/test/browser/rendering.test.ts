@@ -8,7 +8,7 @@ import { hasExcessiveBidi, hasRiskyRun } from "../../src/components/PlainText.js
 import { needsPlainText } from "../../src/components/markdownGuard.js";
 import { remarkGuardAst, serializeMarkdown } from "../../src/components/markdownTree.js";
 import { ZERO_USAGE } from "../../src/lib/metering.js";
-import { button, choice, closeSettings, context, forgive, net, openPage, openSettings, origin, receipts, send, startDemo, walletButton } from "./harness.js";
+import { button, closeSettings, context, forgive, net, openPage, openSettings, origin, receipts, send, startDemo, walletButton } from "./harness.js";
 
 const workerUrl = /\/assets\/markdownWorker-[^/]+\.js$/;
 const highlightUrl = /\/assets\/highlightWorker-[^/]+\.js$/;
@@ -369,7 +369,7 @@ describe("reply rendering", () => {
       assert.equal(await reply.locator('.plain-text[dir="auto"]').textContent(), text);
       await page.getByLabel("Message", { exact: true }).fill("Still responsive");
       assert.ok(performance.now() - start < 2_000, `Example ${i + 1} took at least 2s`);
-      await reply.getByRole("img", { name: "End-to-end encrypted", exact: true }).waitFor();
+      await reply.getByRole("img", { name: "Encrypted", exact: true }).waitFor();
       assert.equal(markdownRequests, 0);
     }
     const start = performance.now();
@@ -607,7 +607,7 @@ describe("reply rendering", () => {
       });
     });
     await page.goto(origin);
-    await choice(page, "Private").waitFor();
+    await page.getByRole("group", { name: "Get started" }).waitFor();
     const policy = await page.locator('meta[http-equiv="Content-Security-Policy"]').getAttribute("content");
     assert.match(policy!, /(^|; )script-src 'self';/);
     assert.ok(scripts.length > 0);
@@ -814,14 +814,14 @@ describe("reply rendering", () => {
         const response = await request(...args);
         if (!response.url.endsWith("/infer")) return response;
         const frames = (await response.text()).split("\n\n").filter(Boolean);
+        let next = 0;
         const body = new ReadableStream({
-          async start(controller) {
-            for (const [i, frame] of frames.entries()) {
-              controller.enqueue(new TextEncoder().encode(frame + "\n\n"));
-              if (i === 0) await new Promise(resolve => window.addEventListener("continue-stream", resolve, { once: true }));
-              else await new Promise(resolve => setTimeout(resolve, 45));
-            }
-            controller.close();
+          async pull(controller) {
+            const frame = frames[next++];
+            if (frame === undefined) return controller.close();
+            controller.enqueue(new TextEncoder().encode(frame + "\n\n"));
+            if (next === 1) await new Promise(resolve => window.addEventListener("continue-stream", resolve, { once: true }));
+            else await new Promise(resolve => setTimeout(resolve, 45));
           },
         });
         return new Response(body, { headers: response.headers });
@@ -1032,10 +1032,10 @@ describe("reply rendering", () => {
       });
       await walletButton(page).click();
       const alert = page.getByRole("alert");
-      await alert.getByText(/Reloading clears Freighter’s in-memory session key.*Reclaim channel.*waiting period/).waitFor();
+      await alert.getByText(/Reloading clears this tab’s Freighter signing key.*Reconnect and open Receipts.*Review refund options.*waiting period/).waitFor();
       assert.equal(await page.locator("html").getAttribute("data-theme"), theme);
       await button(alert, "Reload page").click();
-      await choice(page, "Private").waitFor();
+      await page.getByRole("group", { name: "Get started" }).waitFor();
     }
     forgive(/Test drawer failure/);
   });

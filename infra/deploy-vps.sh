@@ -9,7 +9,7 @@ usage() {
 Usage: deploy-vps.sh [--dry-run] [--help]
 
 Builds a commit in a folder of its own, checks it, swaps it in, restarts the v2 services and waits for
-them to answer. If one does not come up, the version before is put back. Running it again is harmless.
+them to answer. Only already active sellers restart. If startup fails it restores the previous release.
 
   --dry-run   Only say what would be done. Changes nothing, and works on any machine
 
@@ -18,6 +18,8 @@ Settings, all optional, from the environment:
   REF                 Commit, tag or branch to deploy (HEAD). Changes that are not committed are not deployed
   BASE_DIR            Folder of the v2 services (/opt/starcast-directory). Builds need 1 GB free there
   APP_DIR             What the systemd units serve from (BASE_DIR/app)
+  UNIT_DIR            Reviewed service unit files (/etc/systemd/system)
+  RELAY_DIR           Separately installed relay sources (/opt/starcast-relay/app/ml)
   NODE_BIN_DIR        Folder with node and npm (BASE_DIR/node22/bin)
   BUILD_MEMORY_MB     Most memory that a build step may use for JavaScript (2048)
   START_TIMEOUT_SEC   Longest wait for a service to answer (60)
@@ -45,6 +47,8 @@ REPO_DIR=${REPO_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
 REF=${REF:-HEAD}
 BASE_DIR=${BASE_DIR:-/opt/starcast-directory}
 APP_DIR=${APP_DIR:-$BASE_DIR/app}
+UNIT_DIR=${UNIT_DIR:-/etc/systemd/system}
+RELAY_DIR=${RELAY_DIR:-/opt/starcast-relay/app/ml}
 NODE_BIN_DIR=${NODE_BIN_DIR:-$BASE_DIR/node22/bin}
 BUILD_MEMORY_MB=${BUILD_MEMORY_MB:-2048}
 START_TIMEOUT_SEC=${START_TIMEOUT_SEC:-60}
@@ -57,8 +61,9 @@ WEB_URL=${WEB_URL:-http://127.0.0.1:8392}
 SERVICES=(starcast-protocol starcast-directory starcast-points starcast-node)
 WEB=starcast-web
 # What is swapped, relative to APP_DIR. Anything else in there is left alone.
-ITEMS=(packages/starcast-protocol packages/starcast-directory packages/starcast-points packages/starcast-node web-dist)
-UNITS=(starcast-web starcast-directory starcast-points starcast-node-modal starcast-node-phala)
+ITEMS=(packages/starcast-protocol packages/starcast-directory packages/starcast-points packages/starcast-node web-dist RELEASE.json)
+UNITS=(starcast-web starcast-directory starcast-points)
+SELLERS=(starcast-node-modal starcast-node-phala)
 
 BUILD_DIR=$BASE_DIR/.build
 NEXT_DIR=$APP_DIR/.next
@@ -73,11 +78,27 @@ run() {
   if [[ $DRY_RUN ]]; then echo "  + $*"; else "$@"; fi
 }
 
+# Ask only for manager metadata. Never dump command lines or the service environment.
+verify_unit_sources() {
+  local unit metadata field
+  if [[ $DRY_RUN ]]; then
+    echo "  + verify loaded unit paths, overrides and reload status against $UNIT_DIR"
+    return
+  fi
+  for unit in "${UNITS[@]}" "${SELLERS[@]}" starcast-modal-shim starcast-phala-shim; do
+    metadata=$(systemctl show "$unit.service" --all --property=LoadState --property=FragmentPath \
+      --property=DropInPaths --property=NeedDaemonReload) || die "Cannot inspect $unit"
+    for field in "LoadState=loaded" "FragmentPath=$UNIT_DIR/$unit.service" "DropInPaths=" "NeedDaemonReload=no"; do
+      grep -Fxq "$field" <<<"$metadata" || die "Check the loaded unit path, drop-ins and daemon reload for $unit"
+    done
+  done
+}
+
 preflight() {
   SHA=$(git -C "$REPO_DIR" rev-parse --verify --quiet "$REF^{commit}") || die "There is no commit called $REF in $REPO_DIR"
   log "Deploying $SHA to $APP_DIR"
   [[ $DRY_RUN ]] && return
-  local tool unit
+  local tool
   [[ -d $APP_DIR && -w $APP_DIR && -w $BASE_DIR ]] || die "$APP_DIR must exist and be writable. Run this as root on the host"
   [[ -x $NODE_BIN_DIR/node && -x $NODE_BIN_DIR/npm ]] || die "There is no node and npm in $NODE_BIN_DIR"
   export PATH=$NODE_BIN_DIR:$PATH
@@ -86,14 +107,11 @@ preflight() {
   done
   node -e 'const [a, b] = process.versions.node.split(".").map(Number); process.exit(a > 22 || (a === 22 && b >= 12) ? 0 : 1)' ||
     die "Node 22.12 or newer is needed"
-  for unit in "${UNITS[@]}"; do
-    systemctl cat "$unit.service" >/dev/null 2>&1 || die "The unit $unit is not installed. See infra/systemd"
-  done
+  verify_unit_sources
   # Held until this process ends, however it ends.
-  if command -v flock >/dev/null; then
-    exec 9>"$BASE_DIR/.deploy.lock"
-    flock -n 9 || die "Another deployment is running"
-  fi
+  command -v flock >/dev/null || die "flock is required for single-writer deployment"
+  exec 9>"$BASE_DIR/.deploy.lock"
+  flock -n 9 || die "Another deployment is running"
 }
 
 # From the commit and not from the checkout, so that COMMIT says exactly what runs.
@@ -102,9 +120,9 @@ export_source() {
   run rm -rf "$BUILD_DIR"
   run mkdir -p "$BUILD_DIR"
   if [[ $DRY_RUN ]]; then
-    echo "  + git -C $REPO_DIR archive $SHA packages | tar -x -C $BUILD_DIR"
+    echo "  + git -C $REPO_DIR archive $SHA packages infra ml cli | tar -x -C $BUILD_DIR"
   else
-    git -C "$REPO_DIR" archive "$SHA" packages | tar -x -C "$BUILD_DIR"
+    git -C "$REPO_DIR" archive "$SHA" packages infra ml cli | tar -x -C "$BUILD_DIR"
   fi
 }
 
@@ -157,6 +175,13 @@ check_staged() {
   done
   run test -s "$NEXT_DIR/web-dist/index.html"
   run test -d "$NEXT_DIR/web-dist/assets"
+  run node "$BUILD_DIR/infra/release.mjs" record --source "$BUILD_DIR" --payload "$NEXT_DIR" --revision "$SHA" \
+    --shims "$BASE_DIR" --units "$UNIT_DIR" --relay "$RELAY_DIR"
+  if [[ $DRY_RUN || -e $APP_DIR/COMMIT ]]; then
+    run node "$BUILD_DIR/infra/release.mjs" rollback-check --payload "$NEXT_DIR" --previous "$APP_DIR" --revision "$SHA"
+  elif [[ -e $APP_DIR/packages || -e $APP_DIR/web-dist || -e $APP_DIR/RELEASE.json ]]; then
+    die "Existing release lacks a revision. Restore a verified release before activation"
+  fi
 }
 
 # Two renames per folder. The services have loaded their code by then, and are restarted right after.
@@ -172,6 +197,7 @@ swap_in() {
     if [[ -e $APP_DIR/$item ]]; then run mv "$APP_DIR/$item" "$PREVIOUS_DIR/$item"; fi
     run mv "$NEXT_DIR/$item" "$APP_DIR/$item"
   done
+  run node "$BUILD_DIR/infra/release.mjs" verify --payload "$APP_DIR" --revision "$SHA"
   write_commit "$SHA"
 }
 
@@ -179,19 +205,37 @@ write_commit() {
   if [[ $DRY_RUN ]]; then
     echo "  + write $1 to $APP_DIR/COMMIT"
   else
-    echo "$1" >"$APP_DIR/COMMIT.next"
+    echo "$1" >"$APP_DIR/COMMIT.next" || return 1
     mv "$APP_DIR/COMMIT.next" "$APP_DIR/COMMIT"
   fi
+}
+
+# Keep this set for both activation and rollback, even when a new process failed to start.
+select_active_sellers() {
+  local unit state
+  for unit in "${SELLERS[@]}"; do
+    if [[ $DRY_RUN ]]; then
+      echo "  + include $unit.service in restarts and checks only when active before activation"
+      continue
+    fi
+    state=$(systemctl show --property=ActiveState --value "$unit.service") || die "Cannot check $unit"
+    case $state in
+      active) UNITS+=("$unit") ;;
+      inactive | failed) log "Keeping $unit stopped" ;;
+      *) die "Wait for $unit to reach a stable state before rollout" ;;
+    esac
+  done
 }
 
 # A node may take 90 seconds to stop, and signs on to a directory that has to be up by then.
 restart_all() {
   local unit
   log "Restarting the services"
-  RESTARTED_AT=$(date +%s)
+  RESTARTED_AT=$(date +%s) || return 1
   for unit in "${UNITS[@]}"; do
-    run systemctl restart "$unit.service"
-    if [[ $unit == starcast-directory ]]; then run sleep 2; fi
+    # The EXIT trap runs without errexit. A later successful unit cannot erase an earlier failure.
+    run systemctl restart "$unit.service" || return 1
+    if [[ $unit == starcast-directory ]]; then run sleep 2 || return 1; fi
   done
 }
 
@@ -227,7 +271,12 @@ web_is_up() {
     [[ $(fetch "$1/") == *"$script"* ]] &&
     [[ $(curl --silent --output /dev/null --max-time 10 --write-out '%{http_code}' "$1/assets/none-$SHA.js") == 404 ]]
 }
-units_are_active() { systemctl is-active --quiet "${UNITS[@]/%/.service}"; }
+units_are_active() {
+  local unit
+  for unit in "${UNITS[@]}"; do
+    systemctl is-active --quiet "$unit.service" || return 1
+  done
+}
 
 verify_up() {
   log "Waiting for the services"
@@ -255,15 +304,20 @@ verify_ready() {
 }
 
 roll_back() {
-  local item
+  local item revision
   [[ -e $PREVIOUS_DIR/COMMIT ]] || { log "ERROR: there is no version before this one to go back to" >&2; return 1; }
+  revision=$(cat "$PREVIOUS_DIR/COMMIT") || return 1
   log "Putting the version before back"
+  # A startup failure leaves the new marker installed. Withdraw it before the
+  # first replacement so an interrupted restore cannot advertise a mixed tree.
+  rm -f "${APP_DIR:?}/COMMIT" "$APP_DIR/COMMIT.next" || return 1
   for item in "${ITEMS[@]}"; do
     # Not there if the swap broke off before it got to this one.
     [[ -e $PREVIOUS_DIR/$item ]] || continue
     rm -rf "${APP_DIR:?}/$item" && mv "$PREVIOUS_DIR/$item" "$APP_DIR/$item" || return 1
   done
-  write_commit "$(cat "$PREVIOUS_DIR/COMMIT")" && restart_all && verify_up
+  node "$BUILD_DIR/infra/release.mjs" verify --payload "$APP_DIR" --revision "$revision" &&
+    write_commit "$revision" && restart_all && verify_up
 }
 
 finish() {
@@ -273,7 +327,7 @@ finish() {
   if [[ $SWAPPED && ! $DRY_RUN ]]; then
     log "ERROR: the new version did not come up. Its logs: journalctl -u <unit> --since -10min" >&2
     code=1
-    roll_back || { log "ERROR: the version before is not back either. Look at $PREVIOUS_DIR" >&2; code=4; }
+    roll_back || { log "ERROR: the version before is not back either. Inspect $APP_DIR and $PREVIOUS_DIR before retrying" >&2; code=4; }
   fi
   run rm -rf "$BUILD_DIR" "$NEXT_DIR"
   # Such as 128 from git.
@@ -290,6 +344,8 @@ main() {
   build
   stage
   check_staged
+  verify_unit_sources
+  select_active_sellers
   swap_in
   restart_all
   verify_up
@@ -301,4 +357,4 @@ main() {
   if [[ $DRY_RUN ]]; then log "Nothing was changed"; else log "$SHA is live"; fi
 }
 
-main
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main; fi

@@ -93,6 +93,8 @@ export interface TestnetAccountOptions {
   log: (step: string) => void;
   /** Wait before the ledger is read again. */
   waitMs?: number;
+  /** Publishing a seller also requires transaction fees and an authorized settlement asset. */
+  seller?: boolean;
 }
 
 interface LedgerAccount {
@@ -104,7 +106,7 @@ interface LedgerAccount {
 const horizonUrl = () =>
   (process.env.STARCAST_HORIZON_URL?.trim() || "https://horizon-testnet.stellar.org").replace(/\/+$/, "");
 
-async function readAccount(address: string, network: NetworkConfig): Promise<LedgerAccount | null> {
+async function readAccount(address: string, network: NetworkConfig, seller = false): Promise<LedgerAccount | null> {
   const response = await fetch(`${horizonUrl()}/accounts/${address}`, {
     redirect: "error",
     signal: AbortSignal.timeout(HORIZON_TIMEOUT_MS),
@@ -112,19 +114,26 @@ async function readAccount(address: string, network: NetworkConfig): Promise<Led
   if (response.status === 404) return null;
   if (!response.ok) throw new Error(`Horizon answered HTTP ${response.status}`);
   const account = readRecord(await response.json(), "account");
-  const line = readArray(account.balances, "balances", 1_000)
-    .map((entry) => readRecord(entry, "balance"))
-    .find((entry) => entry.asset_code === network.assetCode && entry.asset_issuer === network.assetIssuer);
+  const balances = readArray(account.balances, "balances", 1_000).map((entry) => readRecord(entry, "balance"));
+  const line = balances.find((entry) => entry.asset_code === network.assetCode && entry.asset_issuer === network.assetIssuer);
+  if (seller) {
+    if (account.account_id !== undefined && account.account_id !== address) throw new Error("Horizon returned another settlement account");
+    const xlm = balances.find(entry => entry.asset_type === "native")?.balance;
+    if (typeof xlm !== "string" || !/^\d+(\.\d{1,7})?$/.test(xlm) || !/[1-9]/.test(xlm)) {
+      throw new Error("The seller needs XLM for transaction fees");
+    }
+    if (line?.is_authorized === false) throw new Error("The seller's USDC trustline is not authorized");
+  }
   return { sequence: String(account.sequence), usdcUnits: line ? usdcToUnits(String(line.balance)) : null };
 }
 
 async function readUntil(
   address: string,
-  { network, waitMs = DEFAULT_WAIT_MS }: TestnetAccountOptions,
+  { network, waitMs = DEFAULT_WAIT_MS, seller }: TestnetAccountOptions,
   isReady: (account: LedgerAccount | null) => boolean,
 ): Promise<LedgerAccount | null> {
   for (let attempt = 1; ; attempt += 1) {
-    const account = await readAccount(address, network);
+    const account = await readAccount(address, network, seller);
     if (isReady(account) || attempt === MAX_READS) return account;
     await new Promise((done) => setTimeout(done, waitMs));
   }
@@ -147,7 +156,7 @@ export async function prepareTestnetAccount(keypair: Keypair, options: TestnetAc
   const address = keypair.publicKey();
   const asset = paymentAsset(network);
 
-  let account = await readAccount(address, network);
+  let account = await readAccount(address, network, options.seller);
   if (!account) {
     await fundWithFriendbot(address, network.friendbotUrl);
     account = await readUntil(address, options, (found) => found !== null);

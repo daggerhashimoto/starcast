@@ -29,7 +29,7 @@ export function Messages({ chat, openReceipts, openVault, draft }: MessagesProps
   return (
     <ol className="messages" aria-label="Messages">
       {chat.messages.map((message, i) => (
-        <li data-role={message.role} data-status={message.status} key={message.id}>
+        <li data-role={message.role} data-turn={message.id} data-status={message.status} key={message.id} tabIndex={-1}>
           {message.role === "user" ? (
             <>
               {message.text && <CopyButton value={message.text} label="message" />}
@@ -47,8 +47,8 @@ export function Messages({ chat, openReceipts, openVault, draft }: MessagesProps
               {message.error && (
                 <Notice>
                   {message.error.message}
-                  {["insufficient_funds", "no_deposit", "module_not_approved", "session_key_not_authorized"].includes(message.error.code) &&
-                    <button className="text-link" onClick={openVault}>Open vault</button>}
+                  {["insufficient_funds", "no_deposit", "module_not_approved", "module_frozen", "session_key_not_authorized"].includes(message.error.code) &&
+                    <button className="text-link" onClick={openVault}>Open wallet</button>}
                   {message.error.retryable && chat.messages[i - 1]?.role === "user" && (
                     <button className="text-link" onClick={() => draft(chat.messages[i - 1]!)}>
                       <Icon name="again" size={14} />Edit and retry
@@ -61,7 +61,7 @@ export function Messages({ chat, openReceipts, openVault, draft }: MessagesProps
                   {message.text && <CopyButton value={message.text} label="reply" />}
                   {message.relay && <RelayPill message={message} openReceipts={openReceipts} />}
                   {message.receipt && (
-                    <button type="button" className="receipt-pill" onClick={() => openReceipts(message.id)} title="Open the signed receipt">
+                    <button type="button" className="receipt-pill" onClick={() => openReceipts(message.id)} title="Open receipt details">
                       <Seal encrypted={message.encrypted} />
                       <span className="sr-only">Inspect receipt for</span>
                       <span><Money value={amount(message.receipt.turnCostUsdc)} /> USDC</span>
@@ -107,7 +107,7 @@ function LiveMeter({ message, nusdPerToken }: { message: ChatMessage; nusdPerTok
   const tokens = message.relay?.tokens ?? Math.round((message.text.length + message.reasoning.length) / CHARS_PER_TOKEN);
   if (tokens === 0) return <span role="status" className="inline message-note"><Spinner />Generating…</span>;
   return (
-    <div className="meter" title={message.relay ? "Free" : "Estimated from the length of the reply so far. Your input is billed too."}>
+    <div className="meter" title={message.relay ? "Free" : "Estimated from the reply so far. You also pay for input tokens."}>
       <span className="dot busy" />
       <span className="sr-only" role="status">Generating…</span>
       {nusdPerToken !== null && <span><Money value={((tokens * nusdPerToken) / NANO).toFixed(7)} /> USDC</span>}
@@ -124,15 +124,14 @@ const Answer = memo(function Answer({ message }: { message: ChatMessage }) {
   return (
     <>
       <p className="answer-head">
-        {message.relay ? <Icon name="relay" size={17} className="warning" /> :
-          message.encrypted ? <Star size={18} /> : <Icon name="exposed" size={17} className="warning" />}
+        {message.relay ? <Icon name="relay" size={17} /> : <Star size={18} />}
         {message.model}
       </p>
       {omittedMessages > 0 && <p className="message-note">
         {plural(omittedMessages, "earlier message")} left out to fit this model’s context window.
       </p>}
       {!!withheldMessages && <p className="message-note">
-        {plural(withheldMessages, "end-to-end encrypted message")} of this chat stayed out{message.relay ? " of the relay." : ". This seller is not encrypted."}
+        {plural(withheldMessages, "earlier message")} left out of this reply.
       </p>}
       {reasoning && <ThinkingBlock text={reasoning} active={streaming && !text} tokens={message.receipt?.usage.reasoning_tokens} />}
       {text && (needsPlainText(text) ? plain : (
@@ -144,7 +143,7 @@ const Answer = memo(function Answer({ message }: { message: ChatMessage }) {
       ))}
       <Sources sources={sources} />
       {status === "stopped" && <p className="message-note">
-        {message.relay ? "Stopped. Nothing is billed." : "Stopped. Partial replies are billed with your next message."}
+        {message.relay ? "Stopped. You won’t be charged." : "Stopped. The next bill will include this partial reply."}
       </p>}
       {message.finishReason === "length" && <p className="message-note">This reply reached the output limit.</p>}
     </>

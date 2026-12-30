@@ -171,7 +171,7 @@ export class WalletController extends Store<WalletSnapshot> {
       const stop = await watch(wallet.address, config, () => {
         if (this.state.active !== wallet) return;
         this.disconnect();
-        this.set({ error: "Freighter shows another account or network now. Connect it again." });
+        this.set({ error: "The Freighter account or network changed. Reconnect your wallet." });
       });
       if (this.state.active !== wallet) {
         stop();

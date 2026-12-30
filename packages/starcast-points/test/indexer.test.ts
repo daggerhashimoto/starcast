@@ -221,8 +221,8 @@ test("events that could not be written are not taken for written", async (t) => 
   const dir = tempDir(t);
   const store = new PointsStore(dir);
   const page: EventPage = { events: EVENTS, cursor: "1", caughtUp: true, indexedThroughUnix: NOON, historyStartUnix: 0 };
-  // A directory in the place of the temporary file makes the write fail.
-  const obstacle = join(dir, "events", "2026-W52.json.tmp");
+  // A directory in place of the destination prevents atomic publication even after staging succeeds.
+  const obstacle = join(dir, "events", "2026-W52.json");
   mkdirSync(obstacle);
   assert.throws(() => store.commitPage("memory", page));
   assert.equal(store.eventCount, 0);

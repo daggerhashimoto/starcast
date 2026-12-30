@@ -1,5 +1,5 @@
 import { type RefObject, useMemo, useState } from "react";
-import { rate } from "../components/format.js";
+import { rate, shorten } from "../components/format.js";
 import type { ReasoningEffort } from "../lib/protocol.js";
 import { Ic } from "./icons.js";
 import { type ModelRow, SORTS, type Sort, searchModels } from "./models.js";
@@ -13,7 +13,8 @@ interface ModelPickerProps {
   setSort: (sort: Sort) => void;
   isLoading: boolean;
   hasError: boolean;
-  /** Another seller would get what was said so far. */
+  complete: boolean;
+  rejected: number;
   hasMessages: boolean;
   onReload: () => void;
   onChoose: (id: string) => void;
@@ -44,25 +45,30 @@ export function ModelPicker(props: ModelPickerProps) {
           <button type="button" role="option" className="mi model" key={row.id} aria-selected={row.id === props.chosenId}
             disabled={row.blocked !== null} onClick={() => choose(row.id)}>
             <span className="tick">{row.id === props.chosenId && <Ic name="check" size={13} />}</span>
-            <span className="grow">{row.name}<small>{row.blocked ?? row.facts}</small></span>
+            <span className="grow">{row.service}
+              <small title={row.seller}>{shorten(row.seller)}{row.isEncrypted && " · Encrypted"}</small>
+              {row.blocked ? <small>{row.blocked}</small> : row.facts && <small>{row.facts}</small>}
+            </span>
             <span className="cost num">{rate(row.outputNusd)} out<small>{rate(row.inputNusd)} in</small></span>
           </button>
         ))}
       </div>
       {found.length === 0 && (
         <p className="none" role="status">
-          {query ? "No models found" : isLoading ? "Loading models…" : hasError ? "Can’t load the models." : "No models are for sale right now."}
+          {query ? "No models found" : isLoading ? "Loading models…" : hasError ? "Couldn’t load models." : "No models are available right now."}
         </p>
       )}
-      {hasError && (
+      {(hasError || !isLoading) && (
         <div className="foot">
-          {rows.length > 0 && <span>Prices may be out of date.</span>}
-          <button type="button" disabled={isLoading} onClick={props.onReload}>Try Again</button>
+          <span>{hasError ? "Prices may be out of date." : props.complete ? `${rows.length} signed offers` : "Some sellers may be missing."}
+            {props.rejected > 0 && ` · ${props.rejected} rejected`}</span>
+          <button type="button" disabled={isLoading} onClick={props.onReload}>{hasError ? "Try Again" : "Refresh"}</button>
         </div>
       )}
-      {props.hasMessages && <div className="foot">A new seller gets this chat’s earlier messages. If it is not encrypted, encrypted ones stay out.</div>}
+      {props.hasMessages && <div className="foot">Switching offers starts a new chat. You can review your draft before sending.</div>}
+      <div className="foot">Base rates per million tokens. Starcast measures speed with test requests.</div>
       <div className="foot">
-        <span>Prices are per 1M tokens</span>
+        <span>Signed prices · Testnet USDC</span>
         <button type="button" title="Sort by price, speed or checks passed"
           onClick={() => props.setSort(SORTS[(SORTS.indexOf(sort) + 1) % SORTS.length]!)}>Sorted by {sort}</button>
       </div>
@@ -84,7 +90,7 @@ export function EffortPicker({ anchor, effort, onChoose, onClose }: {
 }) {
   return (
     <Popover anchor={anchor} label="Effort" onClose={onClose}>
-      <p className="foot">How long it thinks before it answers</p>
+      <p className="foot">How much reasoning the model uses</p>
       <div role="radiogroup" aria-label="Effort">
         {EFFORTS.map(({ value, label }) => (
           <button type="button" role="radio" className="mi" key={label} aria-checked={effort === value}

@@ -56,7 +56,7 @@ async function readPages(task: Task, maps: { hasFailed: boolean }, name: string,
     const text = toText((await page.getTextContent()).items);
     page.cleanup();
     if (maps.hasFailed) {
-      throw new AttachmentError("incomplete", `Part of “${name}” couldn’t be read, because a character table didn’t load. Check your connection and attach it again.`);
+      throw new AttachmentError("incomplete", `Part of “${name}” couldn’t be read. Check your connection and attach it again.`);
     }
     if (!text) blankPages.push(number);
     parts.push(!text ? `[Page ${number}: no selectable text]` : pdf.numPages > 1 ? `[Page ${number}]\n${text}` : text);
@@ -67,7 +67,7 @@ async function readPages(task: Task, maps: { hasFailed: boolean }, name: string,
     }
   }
   if (blankPages.length === pdf.numPages) {
-    throw new AttachmentError("scanned", `“${name}” has no selectable text. It may be a scan, which can’t be read here.`);
+    throw new AttachmentError("scanned", `“${name}” has no selectable text. Attach a PDF with selectable text or paste the text.`);
   }
   return { text: parts.join("\n\n"), pages: pdf.numPages, ...(blankPages.length ? { blankPages } : {}) };
 }
@@ -100,7 +100,7 @@ export async function extractPdfText(
   let timer: ReturnType<typeof setTimeout> | undefined;
   const failure = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => {
-      reject(new AttachmentError("timeout", `“${name}” took too long to read, so it was stopped. Attach a smaller part of it, or paste the text.`));
+      reject(new AttachmentError("timeout", `“${name}” took too long to read. Attach fewer pages or paste the text.`));
     }, timeoutMs);
     port.addEventListener("error", () => reject(new Error("The worker failed")), { once: true });
   });
@@ -109,7 +109,7 @@ export async function extractPdfText(
   } catch (err) {
     if (err instanceof AttachmentError) throw err;
     if (err instanceof Error && err.name === "PasswordException") {
-      throw new AttachmentError("password", `“${name}” is protected by a password. Save a copy without one and attach that.`);
+      throw new AttachmentError("password", `“${name}” is password-protected. Attach a copy without a password.`);
     }
     throw new AttachmentError("invalid", `“${name}” couldn’t be read as a PDF. It may be damaged.`);
   } finally {

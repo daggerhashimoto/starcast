@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { connect } from "node:net";
 import { type TestContext, test } from "node:test";
 import {
@@ -17,7 +20,7 @@ import {
   tunnelIdFor,
 } from "@starcast/protocol";
 import { WebSocket } from "ws";
-import { SecretShopper, TunnelError } from "../src/index.js";
+import { QualityTracker, SecretShopper, TunnelError, termsDigest } from "../src/index.js";
 import { direct, manifest, offering, startDirectory } from "./support.js";
 
 /** The node's end of a tunnel, driven by hand. */
@@ -362,6 +365,76 @@ test("a newer connection of the same seller replaces the older one", async (t) =
   await newer.next("welcome");
   assert.equal((await older.closed).code, TUNNEL_CLOSE.REPLACED);
   assert.equal((await get("/v1/health")).tunnels, 1);
+});
+
+test("a socket that arrives before a fresh manifest cannot inherit a crashed owner's qualification", async (t) => {
+  const signer = Ed25519Signer.random();
+  const id = signer.publicKeyHex;
+  const signed = manifest(signer, [offering("model")]);
+  const tracker = new QualityTracker({ initialStatus: "pending", now: Date.now });
+  tracker.seen(id, "model", "community", termsDigest(signed, signed.offerings[0]!));
+  tracker.record(id, "model", { score: 1, failure: null, ttftMs: 1, tokensPerSec: 40 });
+  const dir = await mkdtemp(join(tmpdir(), "directory-lease-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const stateFile = join(dir, "state.json");
+  await writeFile(stateFile, JSON.stringify({ version: 1, network: "stellar-testnet", shopper: null, quality: tracker.state() }));
+  const { url, post, get } = await startDirectory(t, { stateFile, allowUnprobed: false });
+  const node = await dial(t, url, signer);
+  await node.next("welcome");
+  assert.equal((await post("/v1/manifests", signed)).status, 200);
+  assert.equal((await get("/v1/offerings")).total, 0);
+  const row = (await get("/v1/sellers/" + id)).offerings[0];
+  assert.equal(row.status, "pending");
+  assert.equal(row.evidence.tools, "untested");
+  assert.equal(row.samples.length, 1);
+});
+
+test("owner loss fences an open stream, invalidates discovery and requires reconnect and requalification", async (t) => {
+  let now = 1;
+  const { directory, url, get, post } = await startDirectory(t, {
+    allowUnprobed: false, tunnel: { pingIntervalMs: 10_000, leaseClock: () => now },
+  });
+  const signer = Ed25519Signer.random();
+  const id = signer.publicKeyHex;
+  const old = await dial(t, url, signer);
+  await old.next("welcome");
+  await post("/v1/manifests", manifest(signer, [offering("a"), offering("b")]));
+  const pass = { score: 1, failure: null, ttftMs: 1, tokensPerSec: 40 };
+  for (const name of ["a", "b"]) directory.quality.record(id, name, pass);
+  const first = await get("/v1/offerings?limit=1");
+  assert.equal(first.total, 2);
+  const route = "/v1/route/" + id;
+  const started = fetch(url + route + "/infer", { method: "POST", body: "{}" });
+  const request = await old.next("request");
+  old.send({ type: "response_head", id: request.id, status: 200, headers: {} });
+  old.send({ type: "response_chunk", id: request.id, data: "partial" });
+  const response = await started;
+  now += 20_001;
+  assert.equal((await post(route + "/infer", {})).body.error.code, "seller_offline");
+  await assert.rejects(response.text());
+  assert.equal((await get("/v1/offerings?limit=1&cursor=" + first.next_cursor)).error.code, "snapshot_expired");
+  assert.equal((await get("/v1/offerings")).total, 0);
+  const current = await dial(t, url, signer);
+  await current.next("welcome");
+  assert.equal(current.frames.length, 0, "failed stream was not replayed");
+  assert.equal((await get("/v1/offerings")).total, 0, "new connection has no inherited qualification");
+  directory.quality.record(id, "a", pass);
+  assert.equal((await get("/v1/offerings")).total, 1);
+
+  const audience = new URL(url).host;
+  const issued = Math.floor(Date.now() / 1000);
+  const sig = signer.signHex(Buffer.from(`STARCAST_WITHDRAW_V1\n${audience}\n${id}\n${issued}`, "ascii"));
+  assert.equal((await post("/v1/withdrawals", { seller_id: id, issued_at_unix: issued, audience, sig })).status, 200);
+  assert.equal((await post(route + "/infer", {})).body.error.code, "seller_paused");
+  for (const op of ["voucher", "close"]) {
+    const payment = post(route + "/" + op, {});
+    const frame = await current.next("request");
+    assert.equal(frame.op, op);
+    current.send({ type: "response_head", id: frame.id, status: 200, headers: { "content-type": "application/json" } });
+    current.send({ type: "response_chunk", id: frame.id, data: "{}" });
+    current.send({ type: "response_end", id: frame.id });
+    assert.equal((await payment).status, 200);
+  }
 });
 
 test("a silent seller times out, and too many requests are refused", async (t) => {

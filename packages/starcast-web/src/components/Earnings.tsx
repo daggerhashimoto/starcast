@@ -1,95 +1,163 @@
-import { useState } from "react";
 import type { DirectoryOffering } from "../hooks/index.js";
-import { Command } from "./Command.js";
-import { SELL } from "./commands.js";
-import { averagePrice, GPU_PRESETS, projectSeller, PROTOCOL_FEE, toNanodollars } from "./estimates.js";
-import { estimate, number, percent } from "./format.js";
+import { economics, fixed, SAMPLES, validField, type Scenario } from "./sellerEconomics.js";
 import { Slider } from "./ui.js";
 
-type Field = "priceIn" | "priceOut" | "volume";
-const fields: [Field, string, string, number][] = [
-  ["priceIn", "Input price", "USD per 1M", 1_000],
-  ["priceOut", "Output price", "USD per 1M", 1_000],
-  ["volume", "Daily volume", "M tokens", 100_000],
-];
+type Field = keyof Scenario;
+const categories = {
+  base: [["priceIn", "Input price"], ["priceOut", "Output price"]],
+  cache: [["priceRead", "Cache read"], ["priceWrite", "Cache write"]],
+  long: [["longIn", "Long input"], ["longOut", "Long output"], ["longRead", "Long cache read"], ["longWrite", "Long cache write"]],
+  turnover: [["tps", "Output tok/s"], ["hours", "Hours per day"], ["volume", "Daily volume"]],
+  usage: [["input", "Fresh input"], ["read", "Cache reads"], ["write", "Cache writes"], ["output", "Reply tokens"]],
+  costs: [["watts", "Watts while active"], ["idle", "Watts while idle"], ["electricity", "USD per kWh"], ["rent", "Rent per hour"],
+    ["network", "Network per day"], ["provider", "API per day"], ["probes", "Daily test budget"]],
+} satisfies Record<string, [Field, string][]>;
 
-/** What the fields hold while they are typed in, such as "0." */
-type Draft = Record<Field, string>;
-const draftOf = ({ priceIn, priceOut, volume }: Record<Field, number>): Draft =>
-  ({ priceIn: String(priceIn), priceOut: String(priceOut), volume: String(volume) });
+export function fieldValid(key: Field, raw: string): boolean {
+  switch (key) {
+    case "hours": return validField(raw, 2, 2400);
+    case "tps": return validField(raw, 3, 1_000_000_000, 1);
+    case "volume": return !raw || validField(raw, 6, 100_000_000_000);
+    case "input": case "read": case "write": case "output": case "threshold":
+      return validField(raw, 0, 100_000_000, key === "output" || key === "threshold" ? 1 : 0);
+    case "watts": case "idle": return validField(raw, 0, 1_000_000);
+    case "electricity": case "rent": case "network": case "provider": case "probes":
+      return validField(raw, 6, 1_000_000_000_000);
+    default: return validField(raw, 3, 1_000_000_000);
+  }
+}
 
-const start = GPU_PRESETS[1]!;
+interface Props {
+  offerings: DirectoryOffering[];
+  model: string;
+  value: Scenario;
+  longRates: boolean;
+  change: (next: Scenario, longRates: boolean) => void;
+  problem?: string;
+}
 
-export function Earnings({ offerings }: { offerings: DirectoryOffering[] }) {
-  const [gpu, setGpu] = useState(start.name);
-  const [draft, setDraft] = useState(draftOf(start));
-  const [inputPercent, setInputPercent] = useState(75);
-  const [buyers, setBuyers] = useState(10);
-  const [isTee, setIsTee] = useState(start.isTee);
-  const preset = GPU_PRESETS.find(({ name }) => name === gpu);
-  const value = (field: Field, max: number) => {
-    const parsed = Number(draft[field]);
-    return draft[field].trim() !== "" && Number.isFinite(parsed) && parsed >= 0 && parsed <= max ? parsed : null;
-  };
-  const values = fields.map(([field, , , max]) => value(field, max));
-  const invalid = fields.filter((_, i) => values[i] === null).map(([, label]) => label.toLowerCase());
-  const [priceIn, priceOut, volume] = values.map(entry => entry ?? 0) as [number, number, number];
-  // The command charges whole nanodollars, so the projection does as well.
-  const [nusdIn, nusdOut] = [toNanodollars(priceIn), toNanodollars(priceOut)];
-  const plan = projectSeller({ priceIn: nusdIn / 1_000, priceOut: nusdOut / 1_000, volume, inputPercent, buyers, isTee });
-  const average = averagePrice(offerings, inputPercent);
-  const difference = average ? plan.blendedPrice / average - 1 : null;
-  const streams = preset ? Math.max(1, Math.ceil(plan.sustainedOutput / preset.tokensPerSec)) : null;
-
+export function Earnings({ offerings, model, value: scenario, longRates, change, problem }: Props) {
+  const update = (patch: Partial<Scenario>, enabled = longRates) => change({ ...scenario, ...patch }, enabled);
+  const samples = offerings.filter(({ offering, tokensPerSec }) =>
+    offering.service_id === model && tokensPerSec !== null && tokensPerSec > 0 && tokensPerSec <= 1_000_000);
+  const recorded = SAMPLES.find((sample) => scenario.tps === sample.tps);
+  const fields = (group: [Field, string][]) => (
+    <div className={group === categories.turnover ? "earnings-fields sell-demand" : "earnings-fields"}>
+      {group.map(([key, label]) => (
+        <label key={key}>
+          <span>{label}</span>
+          <span className="input-shell">
+            <input inputMode="decimal" aria-label={label} autoComplete="off" value={scenario[key]}
+              aria-invalid={!fieldValid(key, scenario[key])} maxLength={20} placeholder={key === "volume" ? "Uncapped" : ""}
+              onChange={event => update({ [key]: event.target.value })} />
+          </span>
+        </label>
+      ))}
+    </div>
+  );
+  const invalid = Object.values(categories).flat().find(([key]) =>
+    (!key.startsWith("long") || longRates) && !fieldValid(key, scenario[key]));
+  const invalidThreshold = longRates && !fieldValid("threshold", scenario.threshold);
+  const projection = invalid || invalidThreshold
+    ? null : economics(scenario);
   return (
-    <section className="earnings panel" aria-label="Earnings estimator">
-      <div className="earnings-inputs">
-        <div className="gpu-chips" role="group" aria-label="GPU">
-          {GPU_PRESETS.map(option => (
-            <button type="button" className="pill" key={option.name} aria-pressed={option.name === gpu}
-              onClick={() => { setGpu(option.name); setDraft(draftOf(option)); setIsTee(option.isTee); }}>{option.name}</button>
-          ))}
-          <button type="button" className="pill" aria-pressed={gpu === "Custom"}
-            onClick={() => { setGpu("Custom"); setIsTee(false); }}>Custom</button>
-        </div>
-        <div className="earnings-fields">
-          {fields.map(([field, label, unit], i) => (
-            <label key={field}>
-              <span>{label} <small>{unit}</small></span>
-              <span className="input-shell">
-                <input inputMode="decimal" aria-label={label} autoComplete="off" value={draft[field]} aria-invalid={values[i] === null}
-                  onChange={event => setDraft(old => ({ ...old, [field]: event.target.value }))} />
-              </span>
+    <section className="sell-estimate" aria-label="Earnings estimator">
+      <div className="sell-estimate-controls">
+        <div>
+          <h3>Price per million tokens</h3>
+          <p>Use Testnet USDC with up to three decimal places.</p>
+          {fields(categories.base)}
+          <details className="sell-detail">
+            <summary>Cache and long requests</summary>
+            <p>The seller command uses units of 0.001 test USDC per million tokens.</p>
+            {fields(categories.cache)}
+            <label className="sell-switch">
+              <input type="checkbox" checked={longRates}
+                onChange={event => update({ threshold: event.target.checked ? "2048" : "" }, event.target.checked)} />
+              Price long requests separately
             </label>
+            {longRates && <>
+              <p>Long-request rates apply when input exceeds this threshold. Cached tokens count toward it.</p>
+              {fields([["threshold", "Input threshold"]])}
+              {fields(categories.long)}
+            </>}
+          </details>
+        </div>
+        <div className="sell-usage">
+          <h3>Estimate demand</h3>
+          <p>Enter the combined speed of all streams. Daily volume limits how many millions of tokens you can generate each day.</p>
+          {fields(categories.turnover)}
+          <Slider label="Utilization" value={Number(scenario.utilization)} display={scenario.utilization + "%"}
+            max={100} step={1} onChange={n => update({ utilization: String(n) })} />
+          {projection && <p className="sell-mobile-total" aria-hidden="true">
+            Estimated daily earnings <strong>{projection.net} Testnet USDC</strong>
+          </p>}
+        </div>
+        <details className="sell-detail">
+          <summary>Try a recorded sample</summary>
+          <p>A sample replaces your rates and resets usage to output tokens only.</p>
+          <div className="sell-options">
+            {SAMPLES.map(sample => (
+              <button type="button" key={sample.title} className="pill" aria-pressed={recorded === sample}
+                onClick={() => update({
+                  tps: sample.tps, priceIn: "0.08", priceOut: sample.out, priceRead: "0.016", priceWrite: "0.08",
+                  hours: "24", utilization: "50", volume: "", threshold: "", input: "0", read: "0", write: "0", output: "128",
+                }, false)}>{sample.title}</button>
+            ))}
+          </div>
+          {recorded && <p className="sell-note">Recorded speed for {recorded.model} on {recorded.captured}. Speed changes with load.</p>}
+          {samples.length > 0 && <p>Use a seller’s measured speed and keep your rates.</p>}
+          {samples.map(item => (
+            <button key={item.id} type="button" className="pill" onClick={() => update({ tps: item.tokensPerSec!.toFixed(3) })}>
+              Use {item.sellerAddress.slice(0, 6)}’s speed · {item.tokensPerSec!.toFixed(1)} tok/s
+            </button>
           ))}
-        </div>
-        <div className="sliders">
-          <Slider label="Input share" value={inputPercent} max={100} step={5} display={`${inputPercent}% in, ${100 - inputPercent}% out`}
-            onChange={setInputPercent} />
-          <Slider label="Paying buyers" value={buyers} max={50} display={number(buyers)} onChange={n => setBuyers(Math.max(1, n))} />
-        </div>
+        </details>
+        <details className="sell-detail">
+          <summary>Tokens per request {projection && <span>{projection.input.toLocaleString("en-US")} in · {projection.out.toLocaleString("en-US")} out</span>}</summary>
+          <p>Count each token once. Include reasoning in the reply total. Estimates scale with output.</p>
+          {fields(categories.usage)}
+        </details>
+        <details className="sell-detail">
+          <summary>Operating expenses · real USD</summary>
+          <p>Leave unused costs at zero. Rent covers all scheduled hours. The test budget is separate.</p>
+          {fields(categories.costs)}
+        </details>
+        {projection && problem && <p className="warning" role="status">{problem}</p>}
       </div>
-      <div className="earnings-result">
-        {invalid.length > 0 ? <p className="warning" role="status">Enter a number for the {invalid.join(" and ")}.</p> : (
+      <div className="sell-estimate-result">
+        {!projection ? <p className="warning" role="status">Enter a valid number for the {invalid?.[1].toLowerCase() ?? "input threshold"}.</p> : (
           <>
+            <h3>Estimated Testnet USDC</h3>
             <dl className="revenue" aria-live="polite">
-              <div className="lead"><dt>Per month</dt><dd>{estimate(plan.monthly)} <span>USDC</span></dd></div>
-              <div><dt>Per day</dt><dd>{estimate(plan.daily)}</dd></div>
-              <div><dt>Per year</dt><dd>{estimate(plan.annual)}</dd></div>
-              <div><dt>Points per week</dt><dd>{number(plan.weeklyPoints)}</dd></div>
+              <div className="lead"><dt>Per day</dt><dd>{projection.net}</dd></div>
+              <div><dt>Gross</dt><dd>{fixed(projection.gross)}</dd></div>
+              <div><dt>Fee estimate</dt><dd>{fixed(projection.gross * 25n, 1_000_000_000_000n)}</dd></div>
+              <div><dt>Per active hour</dt><dd>{projection.hourly}</dd></div>
+              <div><dt>Output per day</dt><dd>{projection.generated.toLocaleString("en-US")}</dd></div>
             </dl>
-            <p>
-              {difference !== null && <>Your price is {Math.abs(difference) <= 0.005 ? "at" :
-                `${percent(Math.abs(difference))} ${difference < 0 ? "below" : "above"}`} the directory average. </>}
-              {isTee ? "TEE tier, points × 1.25." : "Community tier."}
-            </p>
-            <p className="fine-print">
-              Testnet USDC after the {percent(PROTOCOL_FEE)} protocol fee, at the volume you enter. Nobody guarantees demand.
-              {streams !== null && ` That is ${number(Math.round(plan.sustainedOutput))} output tokens a second around the clock, or
-                about ${streams} ${streams === 1 ? "stream" : "parallel streams"} at a typical ${preset!.tokensPerSec} tok/s.`}
-              {" "}Points assume clean probes{isTee && ", a published attestation"} and buyers who pay about the same.
-            </p>
-            <Command value={`${SELL} --price-in ${nusdIn} --price-out ${nusdOut}`} label="sell command" />
+            <p>Includes an estimated 2.5% fee. Actual demand, fees and rounding may vary.</p>
+            <h3>Daily earnings by utilization</h3>
+            <div className="sell-sensitivity" role="group" aria-label="Daily proceeds at different utilization levels">
+              {projection.sensitivity.map(item => (
+                <div key={item.pct}>
+                  <span>{item.pct}%</span>
+                  <meter min={0} max={100} value={projection.full ? Number(item.generated * 100n / projection.full) : 0}
+                    aria-label={item.pct + "% utilization"} />
+                  <span>{item.net}</span>
+                </div>
+              ))}
+            </div>
+            {projection.cap !== null && projection.cap > projection.available && (
+              <p className="warning">Demand exceeds capacity. This estimate is capped at {projection.available.toLocaleString("en-US")} output tokens.</p>
+            )}
+            {scenario.threshold && <p>{projection.long ? "Long" : "Base"} rates apply to this example.</p>}
+            <h3>Real USD costs</h3>
+            <dl className="sell-total">
+              <div><dt>Operating cost per day</dt><dd>${fixed(projection.daily)}</dd></div>
+              <div><dt>Test budget</dt><dd>${fixed(projection.allowance)}</dd></div>
+            </dl>
+            <p>Test USDC has no cash value. Budget separately for XLM transaction fees.</p>
           </>
         )}
       </div>

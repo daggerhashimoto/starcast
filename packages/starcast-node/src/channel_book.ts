@@ -180,6 +180,12 @@ export class ChannelBook {
     return this.#channels.size;
   }
 
+  get pendingOpenings(): number { return this.#unconfirmed.size; }
+
+  cancelActive(): void {
+    for (const channel of this.#channels.values()) for (const turn of channel.turns.values()) turn.cancel.abort();
+  }
+
   get minReserveStroops(): bigint {
     return this.#options.policy.minReserveStroops;
   }
@@ -366,10 +372,14 @@ export class ChannelBook {
     const isRepeated = this.#unconfirmed.has(id);
     this.#unconfirmed.set(id, { reserve, abandoned });
     try {
-      await this.#store(id, (store) => store.saveOpening(reserve));
+      if (!await this.#store(id, (store) => store.saveOpening(reserve))) {
+        if (!isRepeated) this.#unconfirmed.delete(id);
+        throw new SellerError("overloaded", "Opening cannot be recorded safely");
+      }
       const { value, txHash } = await this.#options.settlement.openChannel(reserve, { signal: abandoned });
       return { channel: await this.#adopt(value), txHash };
     } catch (err) {
+      if (err instanceof SellerError) throw err;
       const isUnsent = abandoned.aborted && err === abandoned.reason;
       const isRefused = err instanceof SettlementError && !err.retryable;
       if (!isRepeated && (isRefused || isUnsent)) await this.#forgetOpening(id);
@@ -398,6 +408,10 @@ export class ChannelBook {
         recentRequests: [],
         lastUsedAt: this.#options.now(),
         closing: false,
+        issued: [],
+        unbilled: [],
+        lastLedger: record.openedLedger,
+        closeRequestedLedger: record.closeRequestedLedger,
       });
     this.#unconfirmed.delete(record.channelIdHex);
     // In this order, so that one of the two is on disk at any moment.
@@ -509,7 +523,10 @@ export class ChannelBook {
     const oldest = nowUnix - 2 * MAX_REQUEST_AGE_SEC;
     state.recentRequests = state.recentRequests.filter(([, usedAt]) => usedAt >= oldest);
     state.recentRequests.push([turn.requestId, nowUnix]);
-    await this.#save(channel);
+    if (!await this.#save(channel)) {
+      turns.delete(turn.requestId);
+      throw new SellerError("overloaded", "Request cannot be recorded safely");
+    }
   }
 
   #checkCancellations(buyer: string): void {
@@ -539,6 +556,14 @@ export class ChannelBook {
     channel.state.lastUsedAt = this.#options.now();
   }
 
+  async unbilled(channel: Channel, turn: Turn, outcome: "cancelled" | "failed"): Promise<void> {
+    this.dropTurn(channel, turn.requestId);
+    (channel.state.unbilled ??= []).push({
+      request_id: turn.requestId, service_id: turn.serviceId, outcome, at: this.#options.now(),
+    });
+    await this.#save(channel);
+  }
+
   /** Bills a turn. Returns null if it was cancelled before it cost anything. */
   async finishTurn(channel: Channel, turn: Turn, result: TurnResult): Promise<SignedReceipt | null> {
     const { signer, now, log } = this.#options;
@@ -556,7 +581,10 @@ export class ChannelBook {
     }
     if (result.isUncounted) this.#noteCancellation(state.buyer);
     else if (turnNusd > 0n) this.#uncounted.delete(state.buyer);
-    if (turnNusd === 0n && result.finishReason === "cancelled") return null;
+    if (turnNusd === 0n && result.finishReason === "cancelled") {
+      await this.unbilled(channel, turn, "cancelled");
+      return null;
+    }
 
     state.cumulativeNusd += turnNusd;
     state.lastSeq += 1n;
@@ -578,7 +606,9 @@ export class ChannelBook {
       issued_at_unix: Math.floor(now() / 1000),
     });
     state.unpaid.push({ receipt, encrypted: turn.encrypted });
-    await this.#save(channel);
+    const { seq, service_id, turn_nusd, pricing_nusd, request_id, finish_reason, issued_at_unix } = receipt;
+    (state.issued ??= []).push({ seq, service_id, turn_nusd, pricing_nusd, request_id, finish_reason, issued_at_unix });
+    if (!await this.#save(channel)) return null;
     return receipt;
   }
 
@@ -596,7 +626,13 @@ export class ChannelBook {
     if (!verifySpendingAuth(state.buyerPkHex, this.#options.settlement.domain, voucher)) {
       refuse("The voucher is not signed by this channel's buyer key");
     }
-    if (voucher.seq <= (state.voucher?.seq ?? 0n)) return;
+    if (voucher.seq <= (state.voucher?.seq ?? 0n)) {
+      if (!await this.#save(channel)) throw new SellerError("overloaded", "Voucher is not yet durable");
+      return;
+    }
+    // After submission even a failed RPC can mean the ledger already paid this
+    // exact voucher. Do not replace it with a later receipt during recovery.
+    if (state.closing && state.settlementAttempts) throw settlementUnavailable();
     const receipt = state.unpaid.find(({ receipt: r }) => BigInt(r.seq) === voucher.seq)?.receipt;
     if (!receipt) return refuse("No receipt has this voucher's seq");
     if (
@@ -608,7 +644,7 @@ export class ChannelBook {
     }
     state.voucher = voucher;
     state.unpaid = state.unpaid.filter(({ receipt: r }) => BigInt(r.seq) > voucher.seq);
-    await this.#save(channel);
+    if (!await this.#save(channel)) throw new SellerError("overloaded", "Voucher is not yet durable");
   }
 
   ack({ state }: Channel): VoucherAck {
@@ -668,6 +704,14 @@ export class ChannelBook {
     await this.#forEachChannel(async (channel) => void (await this.#settle(channel)));
   }
 
+  async settleWhenIdle(id: string): Promise<boolean> {
+    const channel = this.find(id);
+    if (!channel) return !this.#unconfirmed.has(id);
+    if (channel.turns.size || this.#mayStillPay(channel)) return false;
+    await this.#settle(channel);
+    return true;
+  }
+
   /** Returns as soon as no recent receipt is unpaid, and after the grace period in any case. */
   async #waitForVouchers(): Promise<void> {
     const giveUpAt = performance.now() + this.#options.policy.unpaidGraceSec * 1_000;
@@ -685,7 +729,8 @@ export class ChannelBook {
   }
 
   #forEachChannel(run: (channel: Channel) => Promise<void>): Promise<void> {
-    return this.#inBatches([...this.#channels.values()], ({ state }) => state.channelIdHex, run);
+    const deadline = ({ state }: Channel) => Math.min(state.expiryLedger, state.closeRequestedLedger ?? Infinity);
+    return this.#inBatches([...this.#channels.values()].sort((a, b) => deadline(a) - deadline(b)), ({ state }) => state.channelIdHex, run);
   }
 
   async #inBatches<T>(items: T[], idOf: (item: T) => string, run: (item: T) => Promise<void>): Promise<void> {
@@ -703,13 +748,18 @@ export class ChannelBook {
   async #review(channel: Channel, ledger: number): Promise<void> {
     const { settlement, policy, now } = this.#options;
     const { state, turns } = channel;
+    state.lastLedger = ledger;
     if (!state.closing) {
       const record = await settlement.getChannel(state.channelIdHex);
+      if (record) state.closeRequestedLedger = record.closeRequestedLedger;
       const expiring = ledger >= state.expiryLedger - policy.expiryMarginLedgers;
       // A missing record can mean an RPC node that lags behind, so it is no reason to act.
       const urgent = expiring || (record?.status ?? "active") !== "active";
       const idle = turns.size === 0 && now() - state.lastUsedAt >= policy.idleCloseMs;
-      if (!urgent && (!idle || this.#mayStillPay(channel))) return;
+      if (!urgent && (!idle || this.#mayStillPay(channel))) {
+        await this.#save(channel);
+        return;
+      }
       state.closing = true;
       // Once the deadline passes the buyer gets everything back, also what earlier vouchers paid for.
       // No reply still running is worth that, so it is cut short.
@@ -731,11 +781,17 @@ export class ChannelBook {
     const id = state.channelIdHex;
     state.closing = true;
     await channel.topUp?.catch(() => {});
+    state.settlementAttempts = (state.settlementAttempts ?? 0) + 1;
     await this.#save(channel);
     const { voucher } = state;
     const owed = voucher?.cumulativeAmountStroops ?? 0n;
-    const { value: outcome, txHash } =
-      voucher && owed > 0n ? await settlement.closeChannel(voucher) : await settlement.cancelChannel(id);
+    const { value: outcome, txHash } = await (
+      voucher && owed > 0n ? settlement.closeChannel(voucher) : settlement.cancelChannel(id)
+    ).catch(async (err: unknown): Promise<never> => {
+      state.lastSettlementFailure = err instanceof SettlementError ? err.code : "unknown";
+      await this.#save(channel);
+      throw err;
+    });
     const spent = outcome === "refunded" ? 0n : owed;
 
     const ack: CloseAck = {
@@ -745,15 +801,20 @@ export class ChannelBook {
       spent_stroops: spent.toString(),
       tx_hash: txHash,
     };
+    state.final = {
+      status: outcome === "refunded" ? "refunded" : spent > 0n ? "settled" : "cancelled",
+      at: this.#options.now(), tx_hash: txHash, gross_stroops: String(spent),
+    };
+    if (voucher && outcome === "refunded") await store.archiveRefunded(state);
+    else if (store.archiveClosed) await store.archiveClosed(state);
+    else await store.delete(id);
     this.#channels.delete(id);
     this.#closed.set(id, ack);
     if (this.#closed.size > MAX_REMEMBERED_CLOSED) this.#closed.delete(this.#closed.keys().next().value!);
     if (voucher && outcome === "refunded") {
       log(`Channel ${id} was refunded before voucher seq ${voucher.seq} (${owed} stroops) could settle`);
-      await store.archiveRefunded(state);
       return ack;
     }
-    await store.delete(id);
     const missed = nanodollarsToStroopsCeil(state.cumulativeNusd) - spent;
     log(
       `Closed channel ${id} for ${spent} stroops (${txHash ?? "already closed"})` +
@@ -771,11 +832,11 @@ export class ChannelBook {
   async #save(channel: Channel): Promise<boolean> {
     const id = channel.state.channelIdHex;
     // A turn that was cut short may end after its channel closed, and must not bring the file back.
-    if (this.#channels.get(id) !== channel) return false;
+    if (this.#channels.get(id) !== channel || channel.state.final) return false;
     return this.#store(id, (store) => store.save(channel.state));
   }
 
-  /** A full disk must not stop the sale: the channel stays right in memory. */
+  /** Preserve settlement and recovery on a full disk. Admission and acknowledgement require durability. */
   async #store(channelIdHex: string, write: (store: ChannelStore) => Promise<void>): Promise<boolean> {
     try {
       await write(this.#options.store);

@@ -116,7 +116,7 @@ function readOfferingConfig(value: unknown, label: string): OfferingConfig {
 }
 
 /** Builds a plugin from one entry of `plugins` in the config file. */
-export function createPlugin(value: unknown, label = "plugin"): SellerPlugin {
+export function createPlugin(value: unknown, label = "plugin", _stateDir?: string, lmStudio = false): SellerPlugin {
   const raw = readRecord(value, label);
   const name = readOneOf(raw.plugin, `${label}.plugin`, PLUGIN_NAMES);
   if ("api_key" in raw) {
@@ -137,6 +137,7 @@ export function createPlugin(value: unknown, label = "plugin"): SellerPlugin {
   const upstream = new Upstream({
     baseUrl,
     allowLocal,
+    localExpenses: optional(raw.local_expenses, (v) => readBoolean(v, `${label}.local_expenses`)) ?? false,
     ...(apiKeyEnv ? { apiKeyEnv } : {}),
     ...(authHeader ? { authHeader } : {}),
     ...(name === "anthropic-compat" ? { headers: { "anthropic-version": anthropicVersion(raw) } } : {}),
@@ -146,5 +147,10 @@ export function createPlugin(value: unknown, label = "plugin"): SellerPlugin {
   const offerings = readArray(raw.offerings, `${label}.offerings`, 64).map((offering, i) =>
     readOfferingConfig(offering, `${label}.offerings[${i}]`),
   );
-  return new ModelServerPlugin(name, upstream, serverKind(name, raw), offerings);
+  const kind = serverKind(name, raw);
+  if (lmStudio && name === "openai-compat") {
+    kind.contextBackend = "lmstudio";
+    kind.listsModels = true;
+  }
+  return new ModelServerPlugin(name, upstream, kind, offerings);
 }

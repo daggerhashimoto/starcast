@@ -31,6 +31,11 @@ export interface SellerView {
  * It refreshes itself every minute.
  */
 export interface DirectoryHook {
+  complete: boolean;
+  received: number;
+  total: number | null;
+  generatedAtUnix: number | null;
+  fetchedAt: number | null;
   offerings: DirectoryOffering[];
   rejected: RejectedManifest[];
   telemetry: OfferingTelemetry[];
@@ -45,6 +50,11 @@ export interface DirectoryHook {
 const REFRESH_MS = 60_000;
 
 const EMPTY = {
+  complete: false,
+  received: 0,
+  total: null as number | null,
+  generatedAtUnix: null as number | null,
+  fetchedAt: null as number | null,
   offerings: [] as DirectoryOffering[],
   rejected: [] as RejectedManifest[],
   telemetry: [] as OfferingTelemetry[],
@@ -69,9 +79,10 @@ export function useDirectory(): DirectoryHook {
     // A newer refresh is under way.
     if (read !== reads.current) return;
     setState((old) => ({
+      ...old,
       ...(listed.status === "fulfilled"
-        ? { offerings: listed.value.offerings, rejected: listed.value.rejected, error: null }
-        : { offerings: old.offerings, rejected: old.rejected, error: errorText(listed.reason) }),
+        ? { ...listed.value, fetchedAt: Date.now(), error: null }
+        : { complete: false, error: errorText(listed.reason) }),
       telemetry: telemetry.status === "fulfilled" ? telemetry.value : old.telemetry,
       health: health.status === "fulfilled" ? health.value : null,
       loading: false,

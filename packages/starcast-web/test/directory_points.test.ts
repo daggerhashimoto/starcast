@@ -155,9 +155,9 @@ describe("points", () => {
   test("health, epochs and both leaderboards", async () => {
     assert.equal((await points.getHealth()).ok, true);
     const epochs = await points.getEpochs();
-    assert.deepEqual(epochs.map((e) => [e.epochId, e.status, e.sellerPoints]), [
-      ["2026-W52", "active", 120],
-      ["2026-W51", "finalized", null],
+    assert.deepEqual(epochs.map((e) => [e.epochId, e.status, e.sellerPoints, e.channels, e.buyers, e.sellers]), [
+      ["2026-W52", "active", 120, 24, 4, 2],
+      ["2026-W51", "finalized", null, null, null, null],
     ]);
     const sellers = await points.getLeaderboard("2026-W52", "seller");
     assert.deepEqual(sellers.entries, [
@@ -166,6 +166,13 @@ describe("points", () => {
     const buyers = await points.getLeaderboard("2026-W51", "buyer");
     assert.equal(buyers.entries[0]!.address, TOP_BUYER);
     assert.equal(buyers.entries[0]!.distinctCounterparties, 2);
+  });
+
+  test("a leaderboard cannot be shown under another week or role", async () => {
+    for (const [id, role] of [["2026-W51", "buyer"], ["2026-W52", "seller"]]) {
+      net.trouble = () => Response.json({ epoch_id: id, role, status: "active", total: 0, entries: [] });
+      await assert.rejects(points.getLeaderboard("2026-W52", "buyer"), /selected week or role/);
+    }
   });
 
   test("one account", async () => {
@@ -203,8 +210,8 @@ describe("points", () => {
   });
 
   test("what a user types never becomes part of the path", async () => {
-    await assert.rejects(points.getAccount("../epochs"), /Stellar account address/);
-    await assert.rejects(points.getLeaderboard("2026-W52/../../health", "seller"), /named like/);
+    await assert.rejects(points.getAccount("../epochs"), /Stellar address starting with G/);
+    await assert.rejects(points.getLeaderboard("2026-W52/../../health", "seller"), /Enter a week in the format/);
   });
 });
 

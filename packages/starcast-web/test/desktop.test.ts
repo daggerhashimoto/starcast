@@ -138,7 +138,8 @@ describe("one balance", () => {
   const state = (change: Partial<MoneyState> & { inAccount?: bigint | null; hasDeposit?: boolean } = {}): MoneyState => {
     const { inAccount = 2_500_000n, hasDeposit = true, ...rest } = change;
     return {
-      status: { exists: true, xlmStroops: 1n, usdcStroops: inAccount, account: hasDeposit ? account : null, moduleApproved: true },
+      status: { exists: true, xlmStroops: 1n, usdcStroops: inAccount, account: hasDeposit ? account : null,
+        moduleApproved: true, moduleFrozen: false },
       step: "ready", isConnecting: false, isPending: false, isSettling: false, keptStroops: 0n, triedAtStroops: null, ...rest,
     };
   };
@@ -222,7 +223,7 @@ describe("words", () => {
     assert.equal(remedy({ blockedBy: "e2ee_unavailable" }), "choose-model");
     assert.equal(remedy({ isEmpty: true }), "add-funds");
     assert.match(obstacleTo({ ...fine, isEmpty: true, isAdding: true })!.text, /Adding/);
-    assert.match(obstacleTo({ ...fine, blockedBy: "settling" })!.text, /Settling/);
+    assert.match(obstacleTo({ ...fine, blockedBy: "settling" })!.text, /Finishing payments/);
     assert.equal(obstacleTo({ ...fine, blockedBy: "streaming" }), null);
     assert.equal(remedy({ blockedBy: "streaming", isReplyElsewhere: true }), "show-reply");
   });
@@ -302,7 +303,8 @@ describe("models", () => {
     assert.deepEqual(ids("Speed").slice(0, 2), ["b", "a"]);
     assert.deepEqual(ids("Checks").slice(0, 2), ["a", "b"]);
     assert.equal(modelRows(offerings, probes, "Price", false)[0]!.id, "open");
-    assert.match(modelRows(offerings, probes, "Price", false)[0]!.facts, /not encrypted/);
+    assert.equal(modelRows(offerings, probes, "Price", false)[0]!.isEncrypted, false);
+    assert.doesNotMatch(modelRows(offerings, probes, "Price", false)[0]!.facts, /encrypt/i);
   });
 
   test("say what is known of them, and are found by it", () => {

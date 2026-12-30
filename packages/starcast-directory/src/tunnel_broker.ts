@@ -54,11 +54,17 @@ export interface TunnelBrokerOptions {
   now: () => number;
   maxStreamsPerSeller?: number;
   pingIntervalMs?: number;
+  /** Lease expiry must not jump when the wall clock changes. */
+  leaseClock?: () => number;
   helloTimeoutMs?: number;
   /** Opening a channel on the ledger happens before the head, so this is generous. */
   headTimeoutMs?: number;
   /** Nodes send a keep-alive every 15 seconds. */
   idleTimeoutMs?: number;
+  /** The data-directory owner must still hold its writer lock. */
+  ownerActive?: () => boolean;
+  /** Cancel cached discovery and withdraw prior evidence when the socket changes. */
+  onOwnershipChange?: (sellerId: string) => void;
 }
 
 /**
@@ -196,7 +202,7 @@ class SellerTunnel {
   readonly streams = new Map<number, ReplyStream>();
   #nextId = 1;
 
-  constructor(readonly socket: WebSocket) {}
+  constructor(readonly socket: WebSocket, readonly generation: number, public expires: number) {}
 
   send(frame: DirectoryFrame): void {
     this.socket.send(encodeFrame(frame));
@@ -219,37 +225,60 @@ export class TunnelBroker {
   });
   readonly #tunnels = new Map<string, SellerTunnel>();
   readonly #options: Required<TunnelBrokerOptions>;
+  #generation = 0;
 
   constructor(options: TunnelBrokerOptions) {
     this.#options = {
       maxStreamsPerSeller: 64,
       pingIntervalMs: 25_000,
+      leaseClock: () => performance.now(),
       helloTimeoutMs: 10_000,
       headTimeoutMs: 100_000,
       idleTimeoutMs: 60_000,
+      ownerActive: () => true,
+      onOwnershipChange: () => {},
       ...options,
     };
   }
 
   get onlineCount(): number {
-    return this.#tunnels.size;
+    return [...this.#tunnels.keys()].filter((seller) => this.isOnline(seller)).length;
   }
 
   isOnline(sellerId: string): boolean {
-    return this.#tunnels.has(sellerId);
+    return this.generation(sellerId) !== null;
+  }
+
+  generation(sellerId: string): number | null {
+    const tunnel = this.#tunnels.get(sellerId);
+    if (!tunnel) return null;
+    if (this.#options.leaseClock() >= tunnel.expires || !this.#options.ownerActive() ||
+        tunnel.socket.readyState !== WebSocket.OPEN) {
+      this.#tunnels.delete(sellerId);
+      tunnel.close(new TunnelError("seller_offline", "The tunnel lease expired"));
+      tunnel.socket.terminate();
+      this.#options.onOwnershipChange(sellerId);
+      return null;
+    }
+    return tunnel.generation;
   }
 
   transportFor(sellerId: string): SellerTransport {
-    return { request: (op, request) => this.request(sellerId, op, request) };
+    // Keep every turn and payment of a probe bound to the connection that qualified for it.
+    const generation = this.generation(sellerId);
+    return { request: (op, request) => this.request(sellerId, op, request, generation) };
   }
 
   async request(
     sellerId: string,
     op: SellerOp,
     request: Omit<SellerRequest, "headers"> & { headers: IncomingHttpHeaders },
+    generation = this.generation(sellerId),
   ): Promise<SellerResponse> {
     const tunnel = this.#tunnels.get(sellerId);
-    if (!tunnel) throw new TunnelError("seller_offline", "The seller is not connected");
+    if (!tunnel || generation === null || generation !== this.generation(sellerId)) {
+      throw new TunnelError("seller_offline", "The seller is not connected");
+    }
     if (tunnel.streams.size >= this.#options.maxStreamsPerSeller) {
       throw new TunnelError("too_many_streams", "The seller has too many open requests");
     }
@@ -273,7 +302,18 @@ export class TunnelBroker {
     request.signal?.addEventListener("abort", abort, { once: true });
     tunnel.socket.send(frame);
     const head = await stream.head;
-    return { ...head, body: stream.body() };
+    const assertCurrent = () => {
+      if (generation !== this.generation(sellerId)) {
+        throw new TunnelError("tunnel_error", "The tunnel owner changed during this request");
+      }
+    };
+    assertCurrent();
+    return { ...head, body: (async function* () {
+      for await (const chunk of stream.body()) {
+        assertCurrent();
+        yield chunk;
+      }
+    })() };
   }
 
   handleUpgrade(request: IncomingMessage, socket: Duplex, head: Buffer): void {
@@ -308,15 +348,18 @@ export class TunnelBroker {
   }
 
   #accept(sellerId: string, socket: WebSocket): void {
-    const tunnel = new SellerTunnel(socket);
+    if (!this.#options.ownerActive()) throw new Error("Directory owner unavailable");
+    const expires = () => this.#options.leaseClock() + 2 * this.#options.pingIntervalMs;
+    const tunnel = new SellerTunnel(socket, ++this.#generation, expires());
     const previous = this.#tunnels.get(sellerId);
     this.#tunnels.set(sellerId, tunnel);
     previous?.socket.close(TUNNEL_CLOSE.REPLACED, "This seller connected from somewhere else");
     previous?.close(new TunnelError("tunnel_error", "The seller reconnected"));
+    this.#options.onOwnershipChange(sellerId);
 
     let alive = true;
     const ping = setInterval(() => {
-      if (!alive) {
+      if (!alive || this.generation(sellerId) !== tunnel.generation) {
         socket.terminate();
         return;
       }
@@ -324,9 +367,12 @@ export class TunnelBroker {
       socket.ping();
     }, this.#options.pingIntervalMs);
     socket.on("pong", () => {
+      if (this.generation(sellerId) !== tunnel.generation) return;
+      tunnel.expires = expires();
       alive = true;
     });
     socket.on("message", (data) => {
+      if (this.generation(sellerId) !== tunnel.generation) return;
       try {
         const frame = parseNodeFrame(rawText(data));
         if (frame.type === "hello") throw new Error("Unexpected hello");
@@ -338,7 +384,10 @@ export class TunnelBroker {
     });
     socket.once("close", () => {
       clearInterval(ping);
-      if (this.#tunnels.get(sellerId) === tunnel) this.#tunnels.delete(sellerId);
+      if (this.#tunnels.get(sellerId) === tunnel) {
+        this.#tunnels.delete(sellerId);
+        this.#options.onOwnershipChange(sellerId);
+      }
       tunnel.close(new TunnelError("tunnel_error", "The seller's connection dropped"));
     });
     tunnel.send({

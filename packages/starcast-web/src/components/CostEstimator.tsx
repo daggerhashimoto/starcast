@@ -1,71 +1,79 @@
-import { useState } from "react";
-import type { DirectoryOffering } from "../hooks/index.js";
-import { compareCosts, REFERENCES, type Workload, WORKLOADS, workloadUsd } from "./estimates.js";
-import { compact, estimate, gpuName, number, percent } from "./format.js";
-import { Bar, Slider } from "./ui.js";
+import { useId, useState } from "react";
+import { type TokenPlan, SHORT_CHAT, planUsage } from "../lib/market.js";
+import { errorText, readInteger } from "../lib/validate.js";
+import { number } from "./format.js";
+import { Icon } from "./StarcastIcon.js";
 
-/** Round steps, so that a slider covers a chat message as well as a whole repository. */
-const INPUT_STEPS = [250, 500, 1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 100_000, 128_000, 200_000, 256_000];
-const OUTPUT_STEPS = [100, 250, 500, 1_000, 2_000, 4_000, 8_000, 15_000, 32_000];
-const stepOf = (steps: number[], value: number) => Math.max(0, steps.indexOf(value));
+const labels = {
+  total_input: "Total input", cached_included: "Cache reads", cache_write: "Cache writes",
+  output: "Expected output", limit: "Output limit",
+};
+export type PlanFields = Record<keyof typeof labels, string>;
+export const editPlan = (plan: TokenPlan, outputLimit = plan.output): PlanFields => ({
+  total_input: String(plan.total_input), cached_included: String(plan.cached_included), cache_write: String(plan.cache_write),
+  output: String(plan.output), limit: String(outputLimit),
+});
+const defaults = editPlan(SHORT_CHAT);
+export function isDefaultPlan(fields: PlanFields) {
+  return (Object.keys(defaults) as (keyof PlanFields)[]).every(key => fields[key] === defaults[key]);
+}
 
-export function CostEstimator({ offerings }: { offerings: DirectoryOffering[] }) {
-  const [work, setWork] = useState<Workload>(WORKLOADS[1]);
-  const change = (part: Partial<Workload>) => setWork(old => ({ ...old, ...part }));
-  const rows = compareCosts(work, offerings);
-  const references = REFERENCES.map(({ name, pricing }) => ({ name, usd: workloadUsd(work, pricing) }));
-  const best = rows.find(row => !row.limit);
-  const most = Math.max(...references.map(({ usd }) => usd), ...rows.map(({ usd }) => usd));
-  const frontier = references[0]!;
-  const saving = best && best.usd < frontier.usd ? 1 - best.usd / frontier.usd : null;
+export function readPlan(fields: PlanFields) {
+  const count = (key: keyof PlanFields) => {
+    const value = fields[key].trim();
+    if (!/^[0-9]{1,9}$/.test(value)) throw new Error(`Enter a whole number for ${labels[key].toLowerCase()}.`);
+    return Number(value);
+  };
+  try {
+    const plan = { total_input: count("total_input"), cached_included: count("cached_included"),
+      cache_write: count("cache_write"), output: count("output") };
+    planUsage(plan);
+    const outputLimit = readInteger(count("limit"), "Output limit", plan.output, 10_000_000);
+    return { plan, outputLimit, error: null };
+  } catch (e) {
+    return { plan: null, outputLimit: null, error: errorText(e) };
+  }
+}
+
+/** The controls and the market share a single plan. Invalid edits never leave a stale result on screen. */
+export function CostEstimator({ fields, change, compactView = false }: {
+  fields: PlanFields; change: (value: PlanFields) => void; compactView?: boolean;
+}) {
+  const { error, plan, outputLimit } = readPlan(fields);
+  const [expanded, setExpanded] = useState(false);
+  const controls = useId();
+  // Keep the discount assumption visible whenever a comparison includes cache usage.
+  const hasCache = plan && (plan.cached_included > 0 || plan.cache_write > 0);
+  const setField = (name: keyof PlanFields, value: string) => {
+    const next = { ...fields, [name]: value };
+    if (name === "output" && fields.limit === fields.output) next.limit = value;
+    change(next);
+  };
   return (
-    <section className="estimator" aria-label="Token cost estimator">
-      <div className="estimator-inputs">
-      <div className="segmented" role="group" aria-label="Workload">
-        {WORKLOADS.map(preset => (
-          <button type="button" key={preset.name} title={`${compact(preset.inputTokens)} in, ${compact(preset.outputTokens)} out`}
-            aria-pressed={preset.inputTokens === work.inputTokens && preset.outputTokens === work.outputTokens && preset.cachePercent === work.cachePercent}
-            onClick={() => setWork(preset)}>{preset.name}</button>
-        ))}
+    <section className="workload" aria-label="Token cost estimator">
+      {!compactView && <h2>Price a request</h2>}
+      {compactView && <button type="button" className="btn token-summary" aria-controls={controls} aria-expanded={expanded}
+        onClick={() => setExpanded(value => !value)}>
+        {expanded ? "Hide fields" : "Edit tokens"}<Icon name={expanded ? "up" : "down"} size={13} />
+      </button>}
+      {compactView && !expanded && plan && !isDefaultPlan(fields) && <p className="token-counts">
+        <span>{number(plan.total_input)} in · {number(plan.output)} out
+          {outputLimit !== plan.output && <> · {number(outputLimit)} max</>}</span>
+        {hasCache && <span>{number(plan.cached_included)} cached · {number(plan.cache_write)} written</span>}
+      </p>}
+      <div id={controls} className="token-fields" hidden={compactView && !expanded}>
+        {(Object.keys(labels) as (keyof PlanFields)[]).map(name =>
+          <label key={name}>
+            {labels[name]}
+            <input inputMode="numeric" autoComplete="off" maxLength={10} value={fields[name]}
+              aria-describedby={controls + "-hint"} onChange={e => setField(name, e.target.value)} />
+          </label>)}
       </div>
-      <div className="sliders">
-        <Slider label="Input tokens" value={stepOf(INPUT_STEPS, work.inputTokens)} max={INPUT_STEPS.length - 1}
-          display={number(work.inputTokens)} onChange={i => change({ inputTokens: INPUT_STEPS[i]! })} />
-        <Slider label="Output tokens" value={stepOf(OUTPUT_STEPS, work.outputTokens)} max={OUTPUT_STEPS.length - 1}
-          display={number(work.outputTokens)} onChange={i => change({ outputTokens: OUTPUT_STEPS[i]! })} />
-        <Slider label="Cached input" value={work.cachePercent} max={100} step={5}
-          display={`${work.cachePercent}%`} onChange={cachePercent => change({ cachePercent })} />
-      </div>
-      </div>
-      <div className="estimator-result">
-      <ul className="costs" aria-label="Cost per request">
-        {rows.map(({ item, usd, isLong, limit }) => (
-          <li key={item.id} className={limit ? "limited" : item === best?.item ? "best" : ""}>
-            <span className="cost-name"><strong>{item.offering.service_id}</strong>
-              <small>{limit === "context" ? "Too long for its context window" : limit === "output" ? "Over its output limit" :
-                `${gpuName(item)}${isLong ? ", long-context rate" : ""}`}</small></span>
-            <span className="mono">${estimate(usd)}</span>
-            <Bar share={usd / most} />
-          </li>
-        ))}
-        {rows.length === 0 && <li className="limited">No live listings to compare.</li>}
-        {references.map(({ name, usd }) => (
-          <li key={name} className="reference">
-            <span className="cost-name"><strong>{name}</strong><small>For comparison</small></span>
-            <span className="mono">${estimate(usd)}</span>
-            <Bar share={usd / most} tone="neutral" />
-          </li>
-        ))}
-      </ul>
-      {best && (
-        <p className="saving" role="status">
-          1,000 of these cost <strong>${estimate(best.usd * 1_000)}</strong> on {gpuName(best.item)}
-          {saving !== null && <>, <strong>{percent(Math.floor(saving * 1_000) / 1_000)}</strong> below the frontier reference</>}.
-        </p>
-      )}
-      <p className="fine-print">Sellers’ costs use their signed prices. The references are illustrative list prices of $3 / $15 and
-        $0.50 / $1.50 per 1M tokens, not a vendor’s quote, and the models differ in quality.</p>
-      </div>
+      <p id={controls + "-hint"} className={error ? "warning" : ""} role={error ? "alert" : undefined}
+        hidden={compactView && !expanded && !error}>
+        {error ? <><Icon name="info" size={15} /> {error}</> :
+          "Count cached tokens in total input. The estimate uses expected output. The output limit includes reasoning."}
+      </p>
     </section>
   );
 }

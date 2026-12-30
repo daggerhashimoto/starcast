@@ -19,6 +19,7 @@ import { FakeTestnet, config } from "../testnet.js";
 const ROOT = fileURLToPath(new URL("../../../../", import.meta.url));
 const NETWORK_ID = createHash("sha256").update(config.networkPassphrase).digest();
 const CHANNELS = Buffer.from(StrKey.decodeContract(config.channelsContract));
+const HOSTS = [config.rpcUrl, config.horizonUrl, config.friendbotUrl, config.directoryUrl, config.pointsUrl];
 const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString("hex");
 
 /** What the app's Rust side does and knows. */
@@ -40,6 +41,7 @@ export class StandIn {
   removalsAsked = 0;
   /** The kinds of messages that were signed, and `transaction`. */
   readonly signed: string[] = [];
+  readonly destinations = new Set<string>();
   readonly #replies = new Map<number, { reader: ReadableStreamDefaultReader<Uint8Array> | undefined; abort: AbortController }>();
 
   constructor(private readonly net: () => FakeTestnet) {}
@@ -89,6 +91,9 @@ export class StandIn {
       return this.answer;
     },
     open: async (id: number, url: string, init: RequestInit) => {
+      const origin = new URL(url).origin;
+      this.destinations.add(origin);
+      assert.ok(HOSTS.includes(origin), "a request outside the checked desktop hosts");
       const abort = new AbortController();
       this.#replies.set(id, { reader: undefined, abort });
       const response = await this.net().fetch(url, { ...init, signal: abort.signal });
@@ -206,6 +211,8 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   await context.close();
+  assert.equal(app.destinations.has(config.relayUrl), false);
+  assert.ok([...app.destinations].every(host => HOSTS.includes(host)));
   assert.deepEqual(complaints, []);
 });
 

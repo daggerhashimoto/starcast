@@ -9,6 +9,7 @@ import {
   readHex,
   readInteger,
   readRecord,
+  readString,
 } from "@starcast/protocol";
 
 /** A channel whose reserve is not known to be free again. */
@@ -94,19 +95,52 @@ export class ProbeFunds {
     for (const value of readArray(raw.spent, "shopper.spent", 1_000_000)) {
       const spent = readRecord(value, "shopper.spent");
       const sellerId = readHex(spent.seller_id, "shopper.spent.seller_id", 32);
+      if (this.#spent.has(sellerId)) throw new Error("Duplicate seller daily spend");
       this.#spent.set(sellerId, readDecimal(spent.stroops, "shopper.spent.stroops", MAX_I128));
     }
     for (const [i, value] of readArray(raw.channels, "shopper.channels", 1_000_000).entries()) {
       const label = `shopper.channels[${i}]`;
       const channel = readRecord(value, label);
+      const channelIdHex = readHex(channel.channelIdHex, `${label}.channelIdHex`, 32);
+      const reserveStroops = readDecimal(channel.reserveStroops, `${label}.reserveStroops`, MAX_I128);
+      if (!reserveStroops || this.#channels.has(channelIdHex)) throw new Error("Invalid or duplicate shopper lock");
       this.lock({
-        channelIdHex: readHex(channel.channelIdHex, `${label}.channelIdHex`, 32),
+        channelIdHex,
         sellerId: readHex(channel.sellerId, `${label}.sellerId`, 32),
         buyer: readAddress(channel.buyer, `${label}.buyer`),
-        reserveStroops: readDecimal(channel.reserveStroops, `${label}.reserveStroops`, MAX_I128),
-        owedStroops: readDecimal(channel.owedStroops, `${label}.owedStroops`, MAX_I128),
+        reserveStroops,
+        owedStroops: readDecimal(channel.owedStroops, `${label}.owedStroops`, reserveStroops),
         deadlineLedger: readInteger(channel.deadlineLedger, `${label}.deadlineLedger`, 0, MAX_U32),
       });
     }
   }
+}
+
+export interface ProbeAccounting {
+  channel_id: string;
+  seller_id: string;
+  service_id: string;
+  started_at_unix: number;
+  attempts: number;
+  successful_requests: number;
+  /** The last checked voucher. Never present this as money known to have settled. */
+  owed_stroops: string | null;
+}
+
+export const PROBE_RETENTION = 10_000;
+
+export function readProbeAccounting(value: unknown): ProbeAccounting[] {
+  return readArray(value, "probe accounting", PROBE_RETENTION).map((item) => {
+    const row = readRecord(item, "probe");
+    const attempts = readInteger(row.attempts, "probe.attempts", 0, 3);
+    return {
+      channel_id: readHex(row.channel_id, "channel_id", 32),
+      seller_id: readHex(row.seller_id, "seller_id", 32),
+      service_id: readString(row.service_id, "service_id", 128),
+      started_at_unix: readInteger(row.started_at_unix, "started_at_unix"),
+      attempts,
+      successful_requests: readInteger(row.successful_requests, "successful_requests", 0, attempts),
+      owed_stroops: row.owed_stroops === null ? null : readDecimal(row.owed_stroops, "owed_stroops", MAX_I128).toString(),
+    };
+  });
 }

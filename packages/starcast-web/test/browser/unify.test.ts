@@ -9,14 +9,13 @@ import { RELAY_MODEL } from "../relay.js";
 import { MODEL, offering } from "../support.js";
 import { config } from "../testnet.js";
 import {
-  button, choice, closeSettings, everythingStored, forgive, misfits, net, openPage, openSettings, origin, receipts, receiptsButton, say, send, startDemo,
+  button, closeSettings, everythingStored, forgive, misfits, net, openPage, openSettings, origin, receipts, receiptsButton, say, send, startDemo,
   walletButton,
 } from "./harness.js";
 
-const LABEL = "Free · Relay (not E2EE)";
-const PAUSED = "Web search paused while files are attached so file contents aren’t sent to search";
-/** What only a reply that is encrypted to a seller may be called. */
-const ENCRYPTED = /encryption active|x25519|(?<!not )end-to-end encrypted|verified e2ee/i;
+const LABEL = "Free";
+const PAUSED = "Web search is paused while this chat includes files.";
+const ENCRYPTED = /\bencrypted\b|unencrypted|encryption active|x25519|verified e2ee|can read|may see|processing undeclared/i;
 
 const composer = (page: Page) => page.locator(".composer");
 const picker = (page: Page) => page.getByRole("dialog", { name: "Choose model" });
@@ -27,8 +26,9 @@ const textFile = (name: string, text: string) => ({ name, mimeType: "text/plain"
 const pdfFile = (name: string, options: Parameters<typeof makePdf>[0]) => ({ name, mimeType: "application/pdf", buffer: makePdf(options) });
 
 async function startFree(page: Page) {
-  await choice(page, "Free").click();
-  await composer(page).getByText(LABEL, { exact: true }).waitFor();
+  await button(page, "Try free").click();
+  await page.getByTitle("Choose model").getByText(LABEL, { exact: true }).waitFor({ state: "attached" });
+  await assertNotCalledEncrypted(composer(page));
 }
 
 async function pick(page: Page, name: RegExp) {
@@ -44,39 +44,68 @@ async function assertNotCalledEncrypted(scope: Locator) {
     ...[...element.querySelectorAll("[title], [aria-label]")].flatMap(({ title, ariaLabel }: Element & { title?: string }) => [title, ariaLabel]),
   ].join("\n"));
   assert.doesNotMatch(words, ENCRYPTED);
-  assert.equal(await scope.locator(".badge.secure, .seal, .positive .sc-icon").count(), 0);
+  assert.equal(await scope.locator('.badge.secure, .seal, .positive:not([title="Wallet ready"]) .sc-icon').count(), 0);
 }
 
+test("the composer and model details skip missing provider information", async () => {
+  const seller = net.addSeller();
+  const page = await openPage();
+  await composer(page).getByText("Encrypted", { exact: true }).waitFor();
+  assert.equal(await composer(page).locator(".recipient > span").count(), 0);
+  await page.locator(".composer-foot").getByRole("button", { name: /^Seller / }).click();
+  const details = page.getByRole("dialog", { name: "Model details" });
+  await details.getByText("Encrypted", { exact: true }).waitFor();
+  assert.doesNotMatch(await page.locator("body").innerText(), /processing undeclared|seller runs the model|can read|may see|hasn’t said/i);
+  assert.deepEqual(seller.model.prompts, []);
+});
+
+test("the composer shows a named provider only for its own model", async () => {
+  const seller = net.addSeller();
+  seller.offered = { ...offering, service_id: "gpt-6.2-sol", aliases: ["starcast/hosted/partner/gpt-6.2-sol"] };
+  net.relay.isOn = true;
+  const page = await openPage();
+  const notice = composer(page).getByText("partner", { exact: true });
+  await notice.waitFor();
+  await composer(page).getByText("Encrypted", { exact: true }).waitFor();
+  await assertNotCalledEncrypted(button(page, "Try free"));
+  await page.getByTitle("Choose model").click();
+  await picker(page).getByText("partner", { exact: true }).waitFor();
+  await page.keyboard.press("Escape");
+  assert.deepEqual(seller.model.prompts, []);
+  await startFree(page);
+  await notice.waitFor({ state: "detached" });
+});
+
 describe("the free relay", () => {
-  test("answers without a wallet, and is named for what it is wherever its reply shows", async () => {
+  test("marks free replies and their details without an encryption label", async () => {
     net.addSeller();
     net.relay.isOn = true;
     const page = await openPage();
     const scripts: string[] = [];
     page.on("request", request => scripts.push(request.url()));
-    // The way with a wallet stays the first one.
-    await choice(page, "Free").waitFor();
-    assert.match(await page.getByRole("group", { name: "How to start" }).getByRole("button").first().innerText(), /^Private/);
+    await button(page, "Try free").waitFor();
+    await page.getByRole("group", { name: "Get started" }).waitFor();
+    assert.equal(await page.getByRole("group", { name: "How to start" }).count(), 0);
     await startFree(page);
     await page.getByText("25/25 free replies left", { exact: true }).waitFor();
     const reply = await say(page, "Hello relay");
     await page.getByText("24/25 free replies left", { exact: true }).waitFor();
 
-    await page.locator(".chat-head").getByText(LABEL, { exact: true }).waitFor();
+    await assertNotCalledEncrypted(page.locator(".chat-head"));
     await reply.locator(".relay-pill").getByText(LABEL, { exact: true }).waitFor();
-    await composer(page).getByText(LABEL, { exact: true }).waitFor();
+    await page.getByTitle("Choose model").getByText(LABEL, { exact: true }).waitFor();
     await assertNotCalledEncrypted(page.locator("#root"));
     const settings = await openSettings(page);
     await settings.getByRole("switch", { name: "Require encryption", checked: true }).waitFor();
-    await settings.getByText("For paid GPUs only. It doesn’t cover the free relay.", { exact: true }).waitFor();
+    await settings.getByText("Applies to paid chats only.", { exact: true }).waitFor();
     await assertNotCalledEncrypted(settings);
     await closeSettings(page);
 
-    await reply.getByRole("button", { name: /^Inspect free reply .*Relay \(not E2EE\)/ }).click();
+    await reply.getByRole("button", { name: /^Inspect free reply Free / }).click();
     const drawer = receipts(page);
-    await drawer.getByText(/^Not end-to-end encrypted\. Starcast’s relay reads/).waitFor();
-    await drawer.getByText(/^Nothing was paid, so there is no signed receipt/).waitFor();
-    await drawer.getByText("Free replies open no channel, so there is nothing to settle.", { exact: true }).waitFor();
+    await drawer.getByText(LABEL, { exact: true }).waitFor();
+    await drawer.getByText(/^Free replies have no signed receipt or payment channel/).waitFor();
+    await drawer.getByText("Free replies don’t use payment channels.", { exact: true }).waitFor();
     assert.equal(await drawer.getByText(LABEL, { exact: true }).count(), 1);
     await assertNotCalledEncrypted(drawer);
 
@@ -93,11 +122,11 @@ describe("the free relay", () => {
     net.addSeller();
     net.relay.isOn = true;
     const page = await openPage();
-    await choice(page, "Free").waitFor();
+    await button(page, "Try free").waitFor();
 
     await page.getByTitle("Choose model").click();
-    const paid = picker(page).getByRole("group", { name: "Paid · E2EE", exact: true });
-    await paid.getByText("Only the GPU reads it", { exact: true }).waitFor();
+    const paid = picker(page).getByRole("group", { name: "Paid · Encrypted", exact: true });
+    await paid.getByText("Paid · Encrypted", { exact: true }).waitFor();
     const free = picker(page).getByRole("group", { name: LABEL, exact: true });
     const row = free.getByRole("button", { name: new RegExp(`^${RELAY_MODEL}`) });
     await row.getByText("25 free replies a day", { exact: true }).waitFor();
@@ -112,7 +141,7 @@ describe("the free relay", () => {
         const { left, top, height } = element.getBoundingClientRect();
         return element.contains(document.elementFromPoint(left + 12, top + height / 2));
       });
-    }, [await free.getByText(LABEL, { exact: true }).elementHandle(), await free.getByRole("button").last().elementHandle()] as const);
+    }, [await free.locator(".pick-label").getByText(LABEL, { exact: true }).elementHandle(), await free.getByRole("button").last().elementHandle()] as const);
     await page.setViewportSize({ width: 1280, height: 720 });
     await picker(page).getByLabel("Search models").fill("llama");
     assert.equal(await paid.count(), 0);
@@ -132,20 +161,22 @@ describe("the free relay", () => {
     await assertNotCalledEncrypted(palette);
     await page.keyboard.press("Escape");
 
-    await page.getByRole("link", { name: "Models", exact: true }).click();
-    const section = page.getByRole("region", { name: "Free on the relay" });
-    await section.getByText(LABEL, { exact: true }).waitFor();
-    assert.equal(await section.getByRole("listitem").count(), 2);
+    await page.getByRole("link", { name: "Market", exact: true }).click();
+    await button(page, "Free").click();
+    const section = page.getByRole("table", { name: "Models" });
+    await section.locator("tbody tr").nth(1).waitFor();
+    assert.equal(await section.locator("tbody tr").count(), 2);
     await assertNotCalledEncrypted(section);
-    await button(page, "Encrypted").click();
-    await section.waitFor({ state: "detached" });
+    assert.equal(await button(page, "Encrypted").count(), 0);
+    await button(page, "Paid").click();
+    assert.equal(await section.locator(".free-row").count(), 0);
+    await button(page, "Sort & filter").click();
+    await page.getByText("Encrypted only", { exact: true }).waitFor();
+    await button(page, "Verified hardware").click();
+    assert.equal(await page.getByRole("button", { name: /^Details of/ }).count(), 0);
     await button(page, "Free").click();
-    assert.equal(await button(page, "Encrypted").getAttribute("aria-pressed"), "false");
     await section.waitFor();
-    await button(page, "TEE").click();
-    assert.equal(await button(page, "Free").getAttribute("aria-pressed"), "false");
-    await button(page, "Free").click();
-    await section.waitFor();
+    assert.equal(await button(page, "Verified hardware").count(), 0);
     assert.equal(await page.getByRole("button", { name: /^Chat with/ }).count(), 0);
     await button(section, `Chat free with ${RELAY_MODEL}`).click();
     await message(page).waitFor();
@@ -160,13 +191,15 @@ describe("the free relay", () => {
     await startDemo(page);
     await say(page, "My private plan");
     await pick(page, new RegExp(`^${RELAY_MODEL}`));
-    await composer(page).getByText(LABEL, { exact: true }).waitFor();
+    await page.getByTitle("Choose model").getByText(LABEL, { exact: true }).waitFor();
+    await assertNotCalledEncrypted(composer(page));
     await say(page, "An open question");
-    await page.getByText("2 end-to-end encrypted messages of this chat stayed out of the relay.", { exact: true }).waitFor();
+    assert.equal(await page.locator(".messages li[data-role]").count(), 2);
+    assert.equal(await page.locator(".messages").getByText(/private plan/i).count(), 0);
     assert.equal(net.relay.requests.length, 1);
     assert.doesNotMatch(JSON.stringify(net.relay.requests), /private plan/i);
-    // Each reply keeps the seal that it came with.
-    assert.equal(await page.locator(".receipt-pill .seal").count(), 1);
+    // The paid reply and its seal stay with their original recipient.
+    assert.equal(await page.locator(".receipt-pill .seal").count(), 0);
     assert.equal(await page.locator(".receipt-pill .badge.relay").count(), 1);
 
     // With a wallet connected, nothing around the chat wears a seal either.
@@ -175,24 +208,19 @@ describe("the free relay", () => {
     await assertNotCalledEncrypted(page.locator(".chat-head"));
     await page.keyboard.press("ControlOrMeta+k");
     const command = page.getByRole("option", { name: /^Require encryption/ });
-    await command.getByText("On, paid GPUs only", { exact: true }).waitFor();
+    await command.getByText("On, paid offers only", { exact: true }).waitFor();
     await assertNotCalledEncrypted(command);
     await page.keyboard.press("Escape");
-    // With the receipt total and a long title, the relay disclosure still fits on a small phone.
+    // Keep the receipt total accessible beside a long title on a small phone.
     await page.setViewportSize({ width: 320, height: 568 });
     const head = page.locator(".chat-head");
-    await head.getByText(LABEL, { exact: true }).waitFor();
+    await assertNotCalledEncrypted(head);
     assert.ok(await head.evaluate(element => element.scrollWidth <= element.clientWidth));
     await receiptsButton(page).click();
     const replies = receipts(page);
-    await replies.getByText("Reply 2 of 2").waitFor();
-    assert.ok(await button(replies, "Next reply").isDisabled());
-    await button(replies, "Previous reply").click();
-    await replies.getByText("Reply 1 of 2").waitFor();
-    await replies.getByText("Receipt SHA-256", { exact: true }).waitFor();
-    assert.ok(await button(replies, "Previous reply").isDisabled());
-    await button(replies, "Next reply").click();
-    await replies.getByText(/^Not end-to-end encrypted\. Starcast’s relay reads/).waitFor();
+    assert.equal(await button(replies, "Previous reply").count(), 0);
+    await replies.getByText(LABEL, { exact: true }).waitFor();
+    await assertNotCalledEncrypted(replies);
     assert.equal(await replies.getByText("Receipt SHA-256", { exact: true }).count(), 0);
     assert.ok(await replies.locator(".drawer-scroll").evaluate(el => el.scrollWidth <= el.clientWidth));
     await page.keyboard.press("Escape");
@@ -203,19 +231,32 @@ describe("the free relay", () => {
     await page.keyboard.press("Escape");
     await page.setViewportSize({ width: 1440, height: 900 });
 
-    // The last reply was free, and the channel of the one before can still be settled.
+    // The paid chat still has its own receipt inspection and settlement, isolated from the free chat.
+    await button(page, "My private plan").click();
+    await page.locator(".receipt-pill .seal").waitFor();
+    assert.equal(await page.locator(".receipt-pill .badge.relay").count(), 0);
+    await say(page, "Another paid question");
     await receiptsButton(page).click();
     const drawer = receipts(page);
-    await drawer.getByText(/^Not end-to-end encrypted\. Starcast’s relay reads/).waitFor();
+    await drawer.getByText("Reply 2 of 2").waitFor();
+    assert.ok(await button(drawer, "Next reply").isDisabled());
+    await button(drawer, "Previous reply").click();
+    await drawer.getByText("Reply 1 of 2").waitFor();
+    await drawer.getByText("Receipt details", { exact: true }).click();
+    await drawer.getByText("Receipt SHA-256", { exact: true }).waitFor();
+    assert.ok(await button(drawer, "Previous reply").isDisabled());
+    await button(drawer, "Next reply").click();
+    await drawer.getByText("How this channel works", { exact: true }).click();
     await drawer.locator(".lifecycle .current").getByText("Paying per reply", { exact: true }).waitFor();
-    await button(drawer, "Settle channels").click();
-    await drawer.getByRole("list", { name: "Settled" }).getByText(/^Settled · 0\.\d+ USDC$/).waitFor();
+    await button(drawer, "Pay sellers and close channels").click();
+    await drawer.getByRole("list", { name: "Payment results" }).getByText(/^Closed\. The seller reports 0\.\d+ USDC\.$/).waitFor();
     await drawer.locator(".lifecycle .done").nth(2).waitFor();
     await page.keyboard.press("Escape");
     await drawer.waitFor({ state: "detached" });
 
+    await button(page, "An open question").click();
     await pick(page, new RegExp(`^${MODEL}`));
-    await composer(page).getByText(LABEL, { exact: true }).waitFor({ state: "detached" });
+    await composer(page).getByText("Encrypted", { exact: true }).waitFor();
     await say(page, "Back in private");
     assert.equal(net.relay.requests.length, 1);
     const wire = JSON.stringify(seller.requests);
@@ -264,40 +305,43 @@ describe("the free relay", () => {
     await page.getByTitle("Choose model").click();
     assert.equal(await picker(page).locator(".pick-group").count(), 1);
     // The browser logs a request that reached nobody. The page adds nothing to that.
-    forgive(new RegExp(`net::ERR_FAILED.*${config.relayUrl}`));
+    forgive(new RegExp(`(?:net::ERR_FAILED.*|Cross-Origin Request Blocked: .* at )${config.relayUrl}/api/mpp/info\\b`));
   });
 });
 
-test("a seller without encryption gets nothing that was encrypted, and each place says so", async () => {
+test("switching to a seller without encryption leaves the badge and the earlier messages behind", async () => {
   const seller = net.addSeller();
   const plain = net.addSeller({ encrypts: false });
   plain.offered = { ...offering, service_id: "Open/Plain-1", aliases: [] };
   const page = await openPage();
   await startDemo(page);
   await say(page, "My private plan");
-  const HANDOFF = "This seller is not encrypted. Earlier encrypted messages stay out.";
+  const HANDOFF = "Switching sellers starts a new chat. Your earlier messages stay here.";
   await (await openSettings(page)).getByRole("switch", { name: "Require encryption", checked: true }).click();
   await closeSettings(page);
   await page.getByTitle("Choose model").click();
-  await picker(page).getByText("Encrypted ones stay out of plaintext sellers.", { exact: false }).waitFor();
+  await picker(page).getByText("Switching models or sellers starts a new chat.", { exact: false }).waitFor();
   await page.keyboard.press("Escape");
   await page.keyboard.press("ControlOrMeta+k");
   await page.getByRole("dialog", { name: "Command palette" }).getByRole("combobox").fill("Plain-1");
   await page.getByRole("dialog", { name: "Command palette" }).getByText(HANDOFF, { exact: true }).waitFor();
   await page.keyboard.press("Enter");
-  await composer(page).getByText(HANDOFF, { exact: true }).waitFor();
+  await page.getByTitle("Choose model").getByText("Open/Plain-1", { exact: true }).waitFor();
+  await assertNotCalledEncrypted(composer(page));
   for (const [width, height] of [[390, 844], [320, 568], [1440, 900]] as const) {
     await page.setViewportSize({ width, height });
     assert.deepEqual((await misfits(page)).filter(found => /neighbour|sideways|sticks/.test(found)), [], `${width} x ${height}`);
   }
   await say(page, "An open question");
-  await page.getByText("2 end-to-end encrypted messages of this chat stayed out. This seller is not encrypted.", { exact: true }).waitFor();
+  assert.equal(await page.locator(".messages li[data-role]").count(), 2);
+  await assertNotCalledEncrypted(page.locator(".messages"));
+  assert.equal(await page.locator(".messages").getByText(/private plan/i).count(), 0);
   assert.match(JSON.stringify(plain.requests), /An open question/);
   assert.doesNotMatch(JSON.stringify(plain.requests), /private plan/i);
 
-  // The first seller is encrypted to, so it gets all of it, and nobody else can read it.
+  // A new thread on the encrypted seller gets neither of the previous transcripts.
   await pick(page, new RegExp(`^${MODEL}`));
-  await composer(page).getByText(HANDOFF, { exact: true }).waitFor({ state: "detached" });
+  await composer(page).getByText("Encrypted", { exact: true }).waitFor();
   await say(page, "Back in private");
   assert.doesNotMatch(JSON.stringify(seller.requests), /private plan|open question|Back in private/i);
 });
@@ -324,8 +368,8 @@ describe("web search", () => {
     const asked: string[] = [];
     page.on("request", request => asked.push(new URL(request.url()).origin));
     // There, but off, while the model is a seller's.
-    assert.ok(await searchToggle(page).isDisabled());
-    assert.match((await searchToggle(page).getAttribute("title"))!, /isn’t available on end-to-end encrypted GPUs/);
+    await page.getByRole("group", { name: "Get started" }).waitFor();
+    assert.equal(await searchToggle(page).count(), 0, "There is no search control until a free model is chosen");
     await startFree(page);
     await searchToggle(page).click();
     assert.equal(await searchToggle(page).getAttribute("aria-pressed"), "true");
@@ -337,12 +381,13 @@ describe("web search", () => {
         if (!response.url.endsWith("/api/mpp/stream")) return response;
         const frames = (await response.text()).split("\n\n").filter(Boolean);
         return new Response(new ReadableStream({
-          async start(controller) {
-            for (const frame of frames) {
-              controller.enqueue(new TextEncoder().encode(`${frame}\n\n`));
-              if (frame.startsWith("event: status")) await new Promise(resolve => window.addEventListener("next-frame", resolve, { once: true }));
+          async pull(controller) {
+            const frame = frames.shift();
+            if (frame === undefined) return controller.close();
+            controller.enqueue(new TextEncoder().encode(`${frame}\n\n`));
+            if (frame.startsWith("event: status")) {
+              await new Promise(resolve => window.addEventListener("next-frame", resolve, { once: true }));
             }
-            controller.close();
           },
         }), { headers: response.headers });
       };
@@ -352,7 +397,8 @@ describe("web search", () => {
     const activity = page.locator(".search-activity");
     const next = () => page.evaluate(() => window.dispatchEvent(new Event("next-frame")));
     await activity.getByText("Planning the search", { exact: true }).waitFor();
-    await page.locator(".chat-head").getByText(LABEL, { exact: true }).waitFor();
+    await assertNotCalledEncrypted(page.locator(".chat-head"));
+    await page.getByTitle("Choose model").getByText(LABEL, { exact: true }).waitFor({ state: "attached" });
     await next();
     await activity.getByText("Searching the web", { exact: true }).waitFor();
     await activity.getByText("“gaussian integral”", { exact: true }).waitFor();
@@ -417,7 +463,8 @@ describe("files", () => {
     await tray.getByText(/^2 pages · /).waitFor();
     assert.ok(loaded.some(url => /pdfExtract/.test(url)) && loaded.some(url => /pdf\.worker/.test(url)));
     assert.ok(loaded.filter(url => /pdf/i.test(url)).every(url => url.startsWith(origin)));
-    await composer(page).getByText("Read in this browser, then encrypted for the seller with your message.", { exact: true }).waitFor();
+    await composer(page).getByText("Encrypted", { exact: true }).waitFor();
+    assert.doesNotMatch(await composer(page).innerText(), /can read|file[s]? (are|will be) encrypted/i);
     assert.deepEqual(await tray.locator(".file-name").allInnerTexts(), ["margins.csv", "report.pdf"]);
 
     await send(page, "Do they agree?");
@@ -482,7 +529,7 @@ describe("files", () => {
     await page.locator(".threads button").first().click();
     assert.deepEqual(await sent.locator(".file-blank").allInnerTexts(), notes);
     const settings = await openSettings(page);
-    const [download] = await Promise.all([page.waitForEvent("download"), settings.getByRole("button", { name: /^Export chats .*unencrypted JSON/ }).click()]);
+    const [download] = await Promise.all([page.waitForEvent("download"), settings.getByRole("button", { name: /^Export chats .*as JSON/ }).click()]);
     const { chats } = JSON.parse(await readFile(await download.path(), "utf8")) as { chats: { messages: { attachments?: { blank_pages?: number[] }[] }[] }[] };
     assert.deepEqual(chats[0]!.messages[0]!.attachments!.map(file => file.blank_pages), [[2], undefined, [2, 4]]);
   });
@@ -541,12 +588,13 @@ describe("files", () => {
     await drop("drop");
     await page.getByText("Drop files to attach them", { exact: true }).waitFor({ state: "detached" });
     await composer(page).getByText("dropped.txt", { exact: true }).waitFor();
-    await composer(page).getByText(`${PAUSED}.`, { exact: true }).waitFor();
+    await composer(page).getByText(PAUSED, { exact: true }).waitFor();
     assert.equal(await searchToggle(page).getAttribute("title"), PAUSED);
     await message(page).evaluate(box => {
-      const data = new DataTransfer();
-      data.items.add(new File(["pasted words"], "pasted.txt", { type: "text/plain" }));
-      box.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: data }));
+      // Firefox supplies its own transfer object for a constructed clipboard event.
+      const paste = new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: new DataTransfer() });
+      paste.clipboardData!.items.add(new File(["pasted words"], "pasted.txt", { type: "text/plain" }));
+      box.dispatchEvent(paste);
     });
     await composer(page).getByText("pasted.txt", { exact: true }).waitFor();
 
@@ -557,11 +605,11 @@ describe("files", () => {
     assert.match(first!.messages.at(-1)!.content, /the secret number is 42[^]*pasted words/);
     assert.equal(first!.tool_choice, "none");
     // The file is still in the chat, so the next question must not reach a search either.
-    await composer(page).getByText(`${PAUSED}.`, { exact: true }).waitFor();
+    await composer(page).getByText(PAUSED, { exact: true }).waitFor();
     await send(page, "And now?");
     assert.equal(net.relay.requests[1]!.tool_choice, "none");
     await button(page, "New chat").first().click();
-    await composer(page).getByText(`${PAUSED}.`, { exact: true }).waitFor({ state: "detached" });
+    await composer(page).getByText(PAUSED, { exact: true }).waitFor({ state: "detached" });
   });
 
   test("that cannot be read are refused with a reason, and the others stay", async () => {
@@ -595,11 +643,11 @@ describe("chat history", () => {
     net.relay.isOn = true;
     const page = await openPage();
     const keeps = (checked: boolean) => page.getByRole("switch", { name: "Save chat history", checked });
-    await choice(page, "Private").waitFor();
+    await page.getByRole("group", { name: "Get started" }).waitFor();
     assert.equal(await page.getByRole("dialog").count(), 0);
     await openSettings(page);
     await keeps(true).waitFor();
-    assert.ok(await page.getByRole("button", { name: /^Export chats .*unencrypted JSON/ }).isDisabled());
+    assert.ok(await page.getByRole("button", { name: /^Export chats .*as JSON/ }).isDisabled());
     await closeSettings(page);
     await startDemo(page);
     await say(page, "Paid words");
@@ -609,10 +657,10 @@ describe("chat history", () => {
     await page.reload();
     const threads = page.locator(".threads").getByText(/^(Paid|Free) words$/);
     await threads.nth(1).waitFor();
-    await page.locator(".threads").getByText("Free relay", { exact: true }).waitFor();
+    await page.locator(".threads").getByText(LABEL, { exact: true }).waitFor();
 
     await openSettings(page);
-    const [download] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: /^Export chats .*unencrypted JSON/ }).click()]);
+    const [download] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: /^Export chats .*as JSON/ }).click()]);
     assert.match(download.suggestedFilename(), /^starcast-chats-\d{4}-\d\d-\d\d\.json$/);
     const text = await readFile(await download.path(), "utf8");
     const file = JSON.parse(text) as { format: string; chats: { title: string; messages: { role: string; text: string; sent_as: string }[] }[] };
@@ -625,14 +673,14 @@ describe("chat history", () => {
 
     await keeps(true).click();
     await keeps(false).waitFor();
-    await page.getByText("Chats aren’t saved and end with this page.", { exact: true }).waitFor();
+    await page.getByText("History is off. Closing this tab clears your chats.", { exact: true }).waitFor();
     assert.doesNotMatch(await everythingStored(page), /enc\.chat\.v1|(Paid|Free) words/);
     assert.equal(await threads.count(), 2);
     await page.reload();
     await openSettings(page);
     await keeps(false).waitFor();
     await closeSettings(page);
-    await page.getByText("Your conversations will", { exact: false }).waitFor();
+    await page.getByText("Start a chat to see it here.", { exact: false }).waitFor();
     assert.equal(await threads.count(), 0);
   });
 });
@@ -641,7 +689,7 @@ test("the message box fits a relay chat with everything on, at each size", async
   net.addSeller();
   net.relay.isOn = true;
   const page = await openPage();
-  await choice(page, "Free").waitFor();
+  await button(page, "Try free").waitFor();
   const sizes = [[1680, 930], [1440, 900], [1280, 720], [1024, 768], [820, 1180], [390, 844], [360, 740], [320, 568]] as const;
   for (const [width, height] of sizes) {
     await page.setViewportSize({ width, height });
@@ -659,7 +707,8 @@ test("the message box fits a relay chat with everything on, at each size", async
     await page.setViewportSize({ width, height });
     const found = (await misfits(page)).filter(text => height > 740 || /neighbour|sideways|sticks/.test(text));
     assert.deepEqual(found, [], `with files, ${width} x ${height}`);
-    assert.ok(await composer(page).getByText(LABEL, { exact: true }).isVisible());
+    await assertNotCalledEncrypted(composer(page));
+    assert.ok(await composer(page).getByText(PAUSED, { exact: true }).isVisible());
     const box = (await composer(page).boundingBox())!;
     assert.ok(box.y >= 0 && box.y + box.height <= height, `the message box leaves the window at ${width} x ${height}`);
     for (const chip of await composer(page).locator(".file-chip").all()) {

@@ -2,6 +2,7 @@
 
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
+import { availableGuest } from "../src/components/relayWords.js";
 import { Ed25519Signer } from "../src/lib/ed25519.js";
 import { NetworkError, ReplyError } from "../src/lib/errors.js";
 import {
@@ -76,6 +77,17 @@ describe("what the relay offers", () => {
     const guarded = readRelayInfo({ ...info, free_tier: { ...info.free_tier, turnstile_required: true } }).models[0]!;
     assert.deepEqual([guarded.guest, guarded.wallet?.dailyTurns], [null, 120]);
     assert.throws(() => readRelayInfo("nonsense"));
+  });
+
+  test("only offers a guest model with replies left and respects the shared limit", () => {
+    const models = [glm, llama];
+    const open = { models, globalCapReached: false, quota: () => null };
+    const empty = { mode: "guest" as const, turnsLeft: 0, searchesLeft: 0, isClosed: false };
+    assert.equal(availableGuest(open), glm);
+    assert.equal(availableGuest({ ...open, quota: model => model === glm ? empty : null }), llama);
+    assert.equal(availableGuest({ ...open, quota: () => empty }), null);
+    assert.equal(availableGuest({ ...open, models: [{ ...glm, guest: null }] }), null);
+    assert.equal(availableGuest({ ...open, globalCapReached: true }), null);
   });
 
   test("the quota is that of whoever asks", async () => {
@@ -163,7 +175,7 @@ describe("a reply", () => {
     assert.equal(refused!.retryable, false);
     net.trouble = () => new Response("<html>", { status: 502 });
     const down = await run(relay).then(() => null, (err: unknown) => err as ReplyError);
-    assert.deepEqual([down?.message, down?.retryable], ["The relay answered with HTTP 502", true]);
+    assert.deepEqual([down?.message, down?.retryable], ["Free chat is unavailable (HTTP 502).", true]);
     net.trouble = () => "offline";
     await assert.rejects(run(relay), NetworkError);
   });

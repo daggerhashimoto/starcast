@@ -19,7 +19,7 @@ const MAYBE_KEY = /S(?=([A-D][A-Z2-7]{54}))/gi;
  * place of an amount, would otherwise end up in the terminal's history and in logs.
  */
 export function redactSecrets(text: string): string {
-  let safe = text.replace(SECRET_KEY, "S…");
+  let safe = text.replace(SECRET_KEY, "S…").replace(/sc(?:t_[a-f0-9]{24}_|[mih]_)[a-f0-9]{64}/g, "sc…");
   for (const [first, rest] of safe.matchAll(MAYBE_KEY)) {
     const key = `${first}${rest}`;
     // With letters or digits around it, only the checksum tells a key from an address or a hash.

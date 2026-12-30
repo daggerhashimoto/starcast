@@ -55,6 +55,12 @@ interface PatternRule {
 
 const RULES: PatternRule[] = [
   {
+    kind: "Starcast local credential",
+    severity: "HIGH",
+    regex: /sc(?:t_[a-f0-9]{24}_|[mih]_)[a-f0-9]{64}/g,
+    reason: "Starcast tool, member, invite or webhook credential detected.",
+  },
+  {
     kind: "Stellar Secret Seed (S...)",
     severity: "HIGH",
     regex: /\bS[A-Z2-7]{55}\b/g,

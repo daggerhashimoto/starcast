@@ -19,17 +19,17 @@ export function FirstStart({ wallet, setUp, later, removeWallet }: FirstStartPro
   if (wallet.isDemoUnreadable) {
     return (
       <Card title="Your wallet didn’t open"
-        text={`${isMac ? "The keychain" : "This computer’s key store"} has your wallet’s key but didn’t open it. Unlock it and try again. Your balance is safe.`}>
+        text={`${isMac ? "The keychain" : "This computer’s key store"} couldn’t open your wallet key. Unlock your key store and try again.`}>
         <Main onClick={setUp} disabled={isConnecting}>Try Again</Main>
-        <button type="button" className="quiet" onClick={later}>Only look at my chats</button>
+        <button type="button" className="quiet" onClick={later}>View chats only</button>
         <button type="button" className="quiet" onClick={removeWallet}>Delete this wallet…</button>
       </Card>
     );
   }
   if (step === "needs_manual_faucet" && address) {
     return (
-      <Card title="Add USDC yourself"
-        text="Today’s free USDC is used up on your network. Send at least 0.20 Testnet USDC to this address and setup goes on by itself.">
+      <Card title="Add test USDC"
+        text="We couldn’t add test USDC automatically. Send at least 0.20 Testnet USDC to this address. Setup will resume automatically.">
         <Address address={address} />
         <a className="btn main-btn big" href={manualFaucetUrl ?? undefined} target="_blank" rel="noreferrer">Open Circle’s Faucet</a>
         <button type="button" className="quiet" onClick={later}>Do this later</button>
@@ -38,7 +38,7 @@ export function FirstStart({ wallet, setUp, later, removeWallet }: FirstStartPro
   }
   if (step === "error" && !isConnecting) {
     return (
-      <Card title="Setup stopped" text={`${sentence(wallet.error ?? "Something went wrong")} Nothing is lost, and setup goes on where it stopped.`} isAlert>
+      <Card title="Setup stopped" text={`${sentence(wallet.error ?? "Something went wrong")} Try again to resume setup.`} isAlert>
         <Main onClick={setUp}>Try Again</Main>
         <button type="button" className="quiet" onClick={later}>Do this later</button>
       </Card>
@@ -57,7 +57,7 @@ export function FirstStart({ wallet, setUp, later, removeWallet }: FirstStartPro
   }
   return (
     <Card title="Set up Starcast"
-      text={`Starcast makes a wallet on this ${isMac ? "Mac" : "computer"} and adds free Testnet USDC for your first chats. The key stays in your ${isMac ? "keychain" : "system’s key store"}.`}>
+      text={`Starcast creates a wallet on this ${isMac ? "Mac" : "computer"} and requests test USDC for your first chats. The key stays in your ${isMac ? "keychain" : "system’s key store"}.`}>
       <Main onClick={setUp}>Set Up</Main>
     </Card>
   );

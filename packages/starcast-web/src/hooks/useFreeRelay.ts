@@ -29,7 +29,7 @@ export interface FreeRelayHook extends RelayInfo {
 }
 
 const REFRESH_MS = 300_000;
-const NOTHING: RelayInfo = { models: [], search: null };
+const NOTHING: RelayInfo = { models: [], search: null, globalCapReached: false };
 
 export function useFreeRelay(wallet: Pick<WalletHook, "active">): FreeRelayHook {
   const [info, setInfo] = useState(NOTHING);
@@ -64,6 +64,8 @@ export function useFreeRelay(wallet: Pick<WalletHook, "active">): FreeRelayHook 
 
   return useMemo(() => ({
     ...info,
+    // A quota response may announce the shared limit before the next catalog refresh.
+    globalCapReached: info.globalCapReached || Object.entries(quotas).some(([key, value]) => value.isClosed && key.endsWith(utcDay())),
     loading,
     allowance: (model: RelayModel) => model[mode],
     quota: (model: RelayModel) => quotas[`${model.id} ${mode} ${utcDay()}`] ?? null,

@@ -11,9 +11,9 @@ import { usePolling } from "./usePolling.js";
  * - `health`: whether the indexer runs, and up to when it has read the ledger.
  * - `epochs`: one per ISO week, newest first.
  * - `leaderboard`: of `epochId` and `role`. Null until it is loaded.
- * - `selectEpoch(id)` with null for the newest, and `setRole("seller" | "buyer")`, load another one.
+ * - The route chooses the week and role. The newest week and buyers are the defaults.
  * - `lookupAccount(G...)`: the points of one account and why some channels do not count. It resolves to
- *   null if that failed, and `error` says why.
+ *   null if that failed. An account error must not dismiss a stale ranking warning.
  *
  * It refreshes itself every two minutes.
  */
@@ -25,9 +25,8 @@ export interface PointsHook {
   leaderboard: Leaderboard | null;
   loading: boolean;
   error: string | null;
+  leaderboardError: boolean;
   refresh: () => Promise<void>;
-  selectEpoch: (epochId: string | null) => void;
-  setRole: (role: PointsRole) => void;
   lookupAccount: (address: string) => Promise<AccountPoints | null>;
 }
 
@@ -40,43 +39,53 @@ const EMPTY = {
   leaderboard: null as Leaderboard | null,
   loading: true,
   error: null as string | null,
+  leaderboardError: false,
 };
 
-export function usePoints(): PointsHook {
+export function usePoints(selected?: string, role: PointsRole = "buyer"): PointsHook {
   const [state, setState] = useState(EMPTY);
-  const [selected, selectEpoch] = useState<string | null>(null);
-  const [role, setRole] = useState<PointsRole>("seller");
   const reads = useRef(0);
 
   // A new one for each choice, so that `usePolling` runs it at once.
   const refresh = useCallback(async () => {
     const { points } = services();
     const read = ++reads.current;
-    setState((old) => ({ ...old, loading: true }));
+    setState(old => ({ ...old, loading: true }));
+    // The weekly audit and totals are useful even if health or the board is unavailable.
+    const [status, weeks] = await Promise.allSettled([points.getHealth(), points.getEpochs()]);
+    if (read !== reads.current) return;
+    const health = status.status === "fulfilled" ? status.value : null;
+    if (weeks.status === "rejected") {
+      setState(old => ({ ...old, health, loading: false, error: errorText(weeks.reason) }));
+      return;
+    }
+    const epochs = weeks.value;
+    const epochId = selected ?? epochs[0]?.epochId ?? null;
+    const hasWeek = !!epochId && epochs.some(epoch => epoch.epochId === epochId);
+    setState(old => ({
+      health, epochs, epochId, loading: hasWeek, error: null, leaderboardError: false,
+      leaderboard: hasWeek && old.leaderboard?.epochId === epochId && old.leaderboard.role === role ? old.leaderboard : null,
+    }));
+    if (!hasWeek || !epochId) return;
     try {
-      const [health, epochs] = await Promise.all([points.getHealth(), points.getEpochs()]);
-      const epochId = selected ?? epochs[0]?.epochId ?? null;
-      const leaderboard = epochId === null ? null : await points.getLeaderboard(epochId, role);
-      if (read === reads.current) setState({ health, epochs, epochId, leaderboard, loading: false, error: null });
-    } catch (err) {
-      if (read === reads.current) setState((old) => ({ ...old, loading: false, error: errorText(err) }));
+      const leaderboard = await points.getLeaderboard(epochId, role);
+      if (read === reads.current) setState(old => ({ ...old, leaderboard, loading: false }));
+    } catch {
+      if (read === reads.current) setState(old => ({ ...old, loading: false, leaderboardError: true }));
     }
   }, [selected, role]);
   usePolling(refresh, REFRESH_MS);
 
   const lookupAccount = useCallback(async (address: string): Promise<AccountPoints | null> => {
     try {
-      const account = await services().points.getAccount(address.trim());
-      setState((old) => ({ ...old, error: null }));
-      return account;
-    } catch (err) {
-      setState((old) => ({ ...old, error: errorText(err) }));
+      return await services().points.getAccount(address.trim());
+    } catch {
       return null;
     }
   }, []);
 
   return useMemo(
-    () => ({ ...state, role, refresh, selectEpoch, setRole, lookupAccount }),
+    () => ({ ...state, role, refresh, lookupAccount }),
     [state, role, refresh, lookupAccount],
   );
 }

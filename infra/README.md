@@ -1,8 +1,8 @@
 # Starcast production infrastructure
 
-What runs Starcast v2 on the VPS but was in no repository: three Node scripts and twelve systemd units, copied from
-the live host on 2026-12-27, when it ran `kimbotai1337/starcast` at `0ae01b6662a4fc5941e861c91ce595c94cbc83cf`. And
-`deploy-vps.sh`, which puts a commit live.
+The original VPS inventory came from 2026-12-27 at `0ae01b6662a4fc5941e861c91ce595c94cbc83cf`.
+The templates here have since changed. See [the Testnet runbook](OPERATIONS.md) for the current release checks,
+offline initialization, seller opt-in, backup, recovery and alarms. No production network is approved by these checks.
 
 **There are no secrets in this folder.** Credentials live only in root-owned files under `/etc/starcast-*` on the host.
 This page names each file and variable and shows placeholders, never values. Variables are listed in tables rather than
@@ -13,6 +13,9 @@ as assignments, so that a secret scan of this folder stays at zero matches.
 | Path here | Path on the host |
 |---|---|
 | `deploy-vps.sh` | Not installed. Run it from a checkout, see [Deploying a commit](#deploying-a-commit) |
+| `release.mjs`, `release-formats.json` | Offline release inventory, Testnet configuration checks and rollback compatibility |
+| `state.mjs` | Offline service backup and isolated restore from a built checkout |
+| `managed-readiness.mjs` | [Local evidence review](MANAGED.md) for a possible hosted service. It grants no access or funding. |
 | `shims/modal-shim.mjs` | `/opt/starcast-directory/modal-shim.mjs` |
 | `shims/phala-shim.mjs` | `/opt/starcast-directory/phala-shim.mjs` |
 | `shims/web-server.mjs` | `/opt/starcast-directory/web-server.mjs` |
@@ -26,20 +29,24 @@ Also on the host, and not copied here:
 | `/opt/starcast-directory/app/packages/starcast-{protocol,directory,points,node}/` | Built packages: `dist/`, `package.json`, lockfile, `node_modules/` |
 | `/opt/starcast-directory/app/web-dist/` | Built `packages/starcast-web` |
 | `/opt/starcast-directory/app/COMMIT` | Full hash of the deployed commit |
+| `/opt/starcast-directory/app/RELEASE.json` | Verified package and web hashes, installed and expected service files, client versions, network policies and storage compatibility |
 | `/opt/starcast-directory/app/.previous/` | The version before, which `deploy-vps.sh` keeps until the next deployment |
 | `/opt/starcast-relay/app/ml`, `/opt/starcast-relay/venv` | Relay code and its Python environment |
 | `/opt/starcast-search/` | Search service, from the separate `starcast-search` repository |
 | `/usr/local/bin/cloudflared` | Tunnel client |
 | `/var/lib/starcast-directory/state.json` | Directory state |
+| `/var/lib/starcast-directory/history.json`, `probes.json` | Signed terms history and a separate private probe export |
 | `/var/lib/starcast-points/` | Points index, cursor and audits |
+| `/var/lib/starcast-points/lifecycle/` | Independently replayable channel and deposit event archive |
 | `/var/lib/starcast-node-modal/`, `/var/lib/starcast-node-phala/` | State of each seller node |
+| `/var/lib/starcast-phala-shim/` | Provider journal and initialization marker used by the shim unit |
 
 ## Shims
 
 | Script | Listens on | What it does |
 |---|---|---|
 | `modal-shim.mjs` | `127.0.0.1:8398` | Sits between the Modal seller node and a scale-to-zero vLLM endpoint on Modal. Answers `/v1/models` and `/health` itself, so heartbeats never wake the GPU. Forwards only `POST /v1/chat/completions`, and retries while Modal wakes up. |
-| `phala-shim.mjs` | `127.0.0.1:8399` | Sits between the Phala seller node and Phala's public inference API. Answers `/v1/models` and `/health` itself. Enforces a daily limit on requests and estimated spend. The counters are in memory, so a restart resets them. |
+| `phala-shim.mjs` | `127.0.0.1:8399` | Answers `/v1/models` and `/health` locally. Persists holds, results and invoice evidence across restarts. Paid dispatch requires a positive provider cap and remaining local headroom. |
 | `web-server.mjs` | `127.0.0.1:8392` | Static server for `app.0ai.run`. Sends the security headers and Content-Security-Policy, and returns 404 for missing assets instead of the app page. |
 
 Both shims exit with code 2 at startup if a required variable is missing or its URL has the wrong form. `phala-shim.mjs` also
@@ -47,7 +54,9 @@ does if a limit or price is set to anything but a number of 0 or more, such as `
 
 ### Differences from the live files
 
-All twelve units are byte-identical to the host. The three scripts are not, and the host needs the new ones:
+The following comparisons describe the original host snapshot. Recheck the actual installation before every rollout.
+Directory and points now require existing state. The Phala shim checks for durable storage and each seller requires
+its own approval. Copying a service template grants no right to publish.
 
 - **`web-server.mjs`** lets the web app connect to `https://starcast-gateway.0ai.run`, the free relay, as the policy in
   `packages/starcast-web/index.html` does. A browser applies both policies, so without this the relay's models never
@@ -69,7 +78,7 @@ All twelve units are byte-identical to the host. The three scripts are not, and 
 deploying a web app whose policy names a new host, and add the web app to `MPP_CORS_ALLOW_ORIGINS` of the relay, see
 [`relay.env`](#etcstarcast-relayrelayenv). The old start-up lines of the shims stay in the journal until it rotates.
 
-| Live file | SHA-256 on the host |
+| Original file | SHA-256 in the 2026-12-27 inventory |
 |---|---|
 | `modal-shim.mjs` | `8a0b4d802a144ee1c08252dc2dbd609f28715fd2d8caf4c8984440450e6c1453` |
 | `phala-shim.mjs` | `680d1612da2561d934a984132d8e9abc609d2ae204e33cfb93bb433d5e23a68d` |
@@ -83,9 +92,9 @@ deploying a web app whose policy names a new host, and add the web app to `MPP_C
 | `starcast-directory` | Seller directory, prober and Testnet faucet, `directory.0ai.run` | 8390 | root | `shopper.env`, `faucet.secret` |
 | `starcast-points` | Points indexer and API, `points.0ai.run` | 8395 | root | none |
 | `starcast-modal-shim` | Runs `modal-shim.mjs` | 8398 | root | `/etc/starcast-node-modal/env` |
-| `starcast-node-modal` | Seller node for `Qwen/Qwen3-8B` | none | root | `config.json`, `seller.secret` |
+| `starcast-node-modal` | Seller node for `Qwen/Qwen3-8B` | none | root | `config.json`, `seller.secret`, `release.env` |
 | `starcast-phala-shim` | Runs `phala-shim.mjs` | 8399 | root | `/etc/starcast-node-phala/env` |
-| `starcast-node-phala` | Seller node for `qwen/qwen4-35b-a3b` | none | root | `config.json`, `seller.secret` |
+| `starcast-node-phala` | Seller node for `qwen/qwen4-35b-a3b` | none | root | `config.json`, `seller.secret`, `release.env` |
 | `starcast-directory-named-tunnel` | Cloudflare tunnel for the v2 services | none | root | `/etc/starcast-directory/cloudflared.env` |
 | `starcast-directory-quick-tunnel` | Temporary tunnel without an account. **Disabled and inactive; kept for reference** | none | root | none |
 | `starcast-relay` | Free-reply relay, `starcast-gateway.0ai.run` | 8787 | `starcast-relay` | `relay.env`, `search.env`, `key.env` |
@@ -147,6 +156,9 @@ The file name has no `.env` ending. The unit itself sets the port, model and lim
 | `SHIM_MODEL_ID`, `SHIM_MAX_MODEL_LEN` | no | Model name and context length to report | `qwen/qwen4-35b-a3b`, `262144` |
 | `SHIM_MAX_DAILY_REQUESTS` | no | Requests allowed per UTC day | `250` |
 | `SHIM_MAX_DAILY_USD` | no | Estimated spend allowed per UTC day | `0.25` |
+| `SHIM_PROVIDER_DAILY_USD` | for paid requests | Operator confirmation of the enforced upstream cap. Missing or zero leaves paid dispatch off. The lower of this and the local cap applies | `<ENFORCED_USD_CAP>` |
+| `SHIM_STATE_DIR` | no | The isolated journal directory. The standalone shim defaults to `~/.starcast/phala-shim` | `/var/lib/starcast-phala-shim` |
+| `SHIM_PAUSED` | no | Set to `1` to halt new forwarding while investigating charges | `0` |
 | `SHIM_INPUT_USD_PER_TOKEN`, `SHIM_OUTPUT_USD_PER_TOKEN` | no | Prices used for the estimate | `0.00000006`, `0.00000036` |
 
 ### `/etc/starcast-node-modal/` and `/etc/starcast-node-phala/`: node files
@@ -155,6 +167,7 @@ The file name has no `.env` ending. The unit itself sets the port, model and lim
 |---|---|
 | `seller.secret` | One line: the seller's secret seed, `<STELLAR_SECRET_SEED>`. The unit passes its path in `STARCAST_NODE_SECRET_FILE` |
 | `config.json` | Node settings: `directory_url`, `chain`, `rpc_url`, `channels_contract`, `deposits_contract`, `data_dir`, `endpoint.mode`, and `plugins[]` with `plugin`, `base_url` (the shim on this machine), `allow_local`, `continuous_usage` and `offerings[]`. Holds no key |
+| `release.env` | Seller-controlled publication approval. Only after reviewing rights and costs may that seller supply `STARCAST_SELLER_RELEASE_FLAGS` with the value `--publish --confirm-rights`. Without both flags the directory-backed process stops. |
 
 ### `/etc/starcast-relay/key.env`
 
@@ -210,23 +223,25 @@ updated. The search service reads its own `STARCAST_SEARXNG_URL` from `search.en
 
 ## Deploying a commit
 
-`deploy-vps.sh` deploys the five v2 packages. Run it as root on the host, from a checkout of this repository:
+`deploy-vps.sh` deploys the five v2 packages on Testnet. First follow [the runbook](OPERATIONS.md) to prepare the service
+templates, exact approved commit, storage and verified rollback baseline. On the authorized host, preview the actions with
 
 ```sh
-git fetch origin && git checkout --detach origin/main
-infra/deploy-vps.sh --dry-run   # what it would do
-infra/deploy-vps.sh
+REF="$REVIEWED_COMMIT" infra/deploy-vps.sh --dry-run
 ```
 
 It never reads the env files or secrets, and does not deploy the relay, the search service, the shims, or the units. In order, it:
 
-1. Exports the commit from git into `/opt/starcast-directory/.build`, so changes that are not committed are not deployed.
+1. Checks systemd's loaded fragments, drop-ins and pending reloads. Exports the commit from git into `/opt/starcast-directory/.build`.
+   CLI and desktop sources are included for inventory checks only.
 2. Builds `starcast-protocol`, `starcast-directory`, `starcast-points`, `starcast-node` and `starcast-web`.
-3. Prepares them in `app/.next` with only the packages they need to run, and checks that each one starts.
-4. Swaps them in one by one, keeps the version before in `app/.previous`, and writes the full hash to `app/COMMIT`.
-5. Restarts `starcast-web`, `starcast-directory`, `starcast-points` and both seller nodes. The shims and tunnels keep
-   running. A node may take up to 90 seconds to stop.
-6. Waits until the web app serves the new version, the directory and the points service answer, and all units are active.
+3. Prepares them in `app/.next`, checks the live files against their reviewed templates, verifies the CSP over loopback,
+   writes `RELEASE.json` and checks that the previous release has compatible state and network settings.
+4. Rechecks systemd and records which seller nodes are active. An unstable service state stops rollout. Swaps the packages in one by one,
+   keeps the version before in `app/.previous`, writes the full hash to `app/COMMIT` and verifies all staged assets again.
+5. Restarts `starcast-web`, `starcast-directory`, `starcast-points` and only the previously active seller nodes.
+   The shims and tunnels keep running. A node may take up to 90 seconds to stop.
+6. Waits until the web app serves the new version, the directory and the points service answer, and all selected units are active.
    If they don't within a minute, it puts the version before back.
 7. Waits until the points service has read the chain past the moment of the restart, for up to 5 minutes. If it doesn't,
    the new version stays, as this also depends on the chain.
@@ -237,14 +252,15 @@ It never reads the env files or secrets, and does not deploy the relay, the sear
 | 1 | Nothing was changed, or the version before is back |
 | 2 | Bad usage |
 | 3 | The new version is live, but a last check failed |
-| 4 | The version before could not be put back. It is in `app/.previous` |
+| 4 | Restoration failed. Inspect the installed files, `app/.previous` and service status before another attempt |
 
 All settings are optional variables, and `--help` lists them. The most useful ones are `REPO_DIR` and `REF`, to deploy
 another checkout or commit, and `PUBLIC_WEB_URL`, `PUBLIC_DIRECTORY_URL` and `PUBLIC_POINTS_URL`, to check the public
 addresses as well. To go back to an earlier version, run it again with `REF` set to that commit. A build needs about 1 GB
 on disk. The host has 8 GB of memory and runs other work, so each build step gets 2 GB at most (`BUILD_MEMORY_MB`).
 
-Afterwards, check that `directory.0ai.run/v1/health` shows both sellers online.
+Afterwards, check that `directory.0ai.run/v1/health` shows the expected connected sellers.
+Check each intentionally published service separately. A connected tunnel alone says nothing about its last probe.
 
 ### Health of the points service
 
@@ -252,6 +268,8 @@ Afterwards, check that `directory.0ai.run/v1/health` shows both sellers online.
 |---|---|---|
 | `/v1/health` | Always 200 while the process runs. Read `ok` and `stale` in the body | People, dashboards |
 | `/v1/ready` | The same body, with 503 when the index is stale. 200 for a short time after a start, while the first round runs | Monitors, `deploy-vps.sh` |
+| `/v1/lifecycle/status` | Per-contract cursor, source window, processed ledger, missing ranges, reconciliation, storage lifetimes and alerts | Payment and archive operators |
+| `/v1/activity?network=...&contract=...` | Request and settlement counts by evidence source. Unclassified request counts are unknown | Operators and public activity reports |
 
 After changing a unit file, run `systemctl daemon-reload` before the restart.
 

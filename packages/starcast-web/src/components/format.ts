@@ -1,7 +1,23 @@
-import type { DirectoryOffering } from "../hooks/index.js";
+import type { Filter } from "../lib/navigation.js";
+import type { DirectoryOffering, PointsEpoch } from "../hooks/index.js";
+import { providerName } from "../lib/market.js";
+
+/** Keep the filter names in shared links independent of the labels people see. */
+export function filterLabel(filter: Filter) {
+  if (filter === "Verified TEE") return "Verified hardware";
+  if (filter === "Local") return "Run by seller";
+  return filter;
+}
 
 export function shorten(value: string, first = 7, last = 5) {
   return value.length > first + last + 1 ? `${value.slice(0, first)}…${value.slice(-last)}` : value;
+}
+
+const dates = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
+export function weekLabel(week: PointsEpoch) {
+  const from = new Date(week.startUnix * 1000);
+  const to = new Date((week.endUnix - 1) * 1000);
+  return from <= to ? dates.formatRange(from, to) : week.epochId;
 }
 
 const numbers = new Intl.NumberFormat("en-US", { maximumFractionDigits: 9 });
@@ -26,6 +42,13 @@ export const estimate = (n: number) => n === 0 || n >= 1 ? dollars.format(n) : s
 export const pretty = (value: string) => value.charAt(0).toUpperCase() + value.slice(1).replaceAll("_", " ");
 export const plural = (n: number, word: string) => `${number(n)} ${word}${n === 1 ? "" : "s"}`;
 
+export function inputSummary(tokens: number, earlier: number, files = 0) {
+  const parts = [];
+  if (files > 0) parts.push(plural(files, "file"));
+  if (earlier > 0) parts.push(plural(earlier, "earlier message"));
+  return `About ${plural(tokens, "input token")}${parts.length ? " including " + parts.join(" and ") : ""}.`;
+}
+
 /** So many page numbers or ranges are named, and the rest is counted. */
 const PAGES_NAMED = 12;
 
@@ -43,14 +66,22 @@ export function blankPagesNote(pages: readonly number[]): string {
   return `${pages.length === 1 ? "page" : "pages"} ${list}${rest ? ` and ${number(rest)} more` : ""} had no selectable text`;
 }
 
-export function hardware({ offering }: DirectoryOffering) {
+/** A seller-declared route in the signed aliases. It does not attest the provider's identity. */
+export function providerSource(item: DirectoryOffering | null): string | null {
+  return item ? providerName(item.offering) : null;
+}
+
+export function hardware(item: DirectoryOffering) {
+  const { offering } = item;
+  const source = providerSource(item);
+  if (source) return source;
   const hint = offering.hardware_hint;
-  if (!hint) return "Hardware unspecified";
+  if (!hint) return "Hardware not listed";
   return [hint.gpu, `${hint.vram_gb} GB`, hint.quantization?.toUpperCase()].filter(Boolean).join(" · ");
 }
 
-export const gpuName = ({ offering }: DirectoryOffering) =>
-  offering.hardware_hint?.gpu.replace(/^NVIDIA\s+(?=\S)/i, "") ?? "Unspecified GPU";
+export const gpuName = (item: DirectoryOffering) =>
+  providerSource(item) ?? item.offering.hardware_hint?.gpu.replace(/^NVIDIA\s+(?=\S)/i, "") ?? "GPU not listed";
 
 export function gpuSpecs({ offering }: DirectoryOffering) {
   const hint = offering.hardware_hint;

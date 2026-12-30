@@ -40,23 +40,24 @@ const rawChannel = (c: ChannelRecord) => ({
   close_requested_ledger: c.closeRequestedLedger,
 });
 
-function call(
+export function contractCall(
   ledger: InMemoryV2Ledger,
   contract: string,
   method: string,
   scVals: xdr.ScVal[],
   caller: string,
   token: string,
+  deposits = DEPOSITS,
 ): unknown {
   const args = scVals.map((arg) => scValToNative(arg) as unknown);
   const missing = (codeName: string) =>
     new SorobanCallError({ message: codeName, contractLabel: "starcast-deposits", codeName });
   switch (method) {
     case "get_config":
-      return contract === DEPOSITS
+      return contract === deposits
         ? { token }
         : {
-            deposits_contract: DEPOSITS,
+            deposits_contract: deposits,
             protocol_fee_bps: 250,
             close_timeout_ledgers: ledger.config.closeTimeoutLedgers,
             max_session_ttl_ledgers: ledger.config.maxSessionTtlLedgers,
@@ -98,14 +99,14 @@ function call(
 }
 
 /** Every wallet holds 5 USDC. Returns a function that undoes it. */
-export function fakeContracts(ledger: InMemoryV2Ledger): () => void {
+export function fakeContracts(ledger: InMemoryV2Ledger, deposits = DEPOSITS): () => void {
   const { read, write, getLatestLedgerSequence, getPaymentBalance } = StarcastV2ContractClient.prototype;
   Object.assign(StarcastV2ContractClient.prototype, {
     async read(this: StarcastV2ContractClient, _l: string, id: string, method: string, args: xdr.ScVal[], parse: (v: unknown) => unknown) {
-      return parse(call(ledger, id, method, args, "", this.config.tokenContractId));
+      return parse(contractCall(ledger, id, method, args, "", this.config.tokenContractId, deposits));
     },
     async write(this: StarcastV2ContractClient, _l: string, id: string, method: string, args: xdr.ScVal[], signer: Keypair, parse: (v: unknown) => unknown) {
-      const value = call(ledger, id, method, args, signer.publicKey(), this.config.tokenContractId);
+      const value = contractCall(ledger, id, method, args, signer.publicKey(), this.config.tokenContractId, deposits);
       return { value: parse(value), txHash: "ab".repeat(32) };
     },
     getLatestLedgerSequence: async () => ledger.sequence,

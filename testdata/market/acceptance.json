@@ -1,0 +1,1023 @@
+{
+  "schema": "starcast-study-acceptance-v1",
+  "status": "Proposed product acceptance examples. Read-only public rates, simulated scenarios. Separate from all protocol wire vectors. No signatures, live keys, deployments, purchase authority or real payouts.",
+  "units": {
+    "rates": "integer nUSD per token",
+    "turn": "integer nUSD",
+    "cumulative_charge": "USDC stroops",
+    "network": "stellar-testnet",
+    "fee_bps": "Illustrative 250 basis points, floored at channel settlement",
+    "clock": "UTC"
+  },
+  "source": "market-evidence.json",
+  "generated_at_utc": "2026-12-28T23:00:10Z",
+  "definitions": {
+    "selection": "Each eligible row fits the input plus requested output, satisfies hard requirements and belongs to the active scope. Pure comparison only. The intended buyer always revalidates the current manifest before dispatch.",
+    "null": "Unknown capability or evidence. A strict requirement fails closed.",
+    "clock": "Assume valid terms at capture except where overridden. Data is synthetic after applying any override to a listing.",
+    "usage": "Fresh, cache read, cache write, visible output and reasoning are disjoint. A strict input threshold applies to the whole turn.",
+    "partial": "A stopped stream may incur later checked usage. A local signature does not prove complete delivery or on-chain settlement.",
+    "version": "Example IDs are unique within this file. Work item IDs refer to starcast-backlog.csv. Public inputs are frozen. Scenario changes and desired outcomes are illustrative.",
+    "pilot_holds": "Known text routes under the in-progress example config. Use each route’s converted request-body byte count before applying the +4096 allowance. Equal lengths for comparison. No capacity, account, network or actual inference checks.",
+    "seller_scenarios": "Output-only, one illustrative stream at reported speed, 24 hours, 50 percent utilization. Price per token is in nUSD. Six-place net display assumes 2.5 percent, no channel rounding or input revenue. Testnet only."
+  },
+  "offers": [
+    {
+      "service_id": "Qwen/Qwen3-8B",
+      "context_length": 16384,
+      "max_output_tokens": 8192,
+      "pricing_nusd": {
+        "input": 80,
+        "cache_read": 10,
+        "cache_write": 80,
+        "output": 240,
+        "long_context_threshold": 0
+      },
+      "supports_tools": true,
+      "supports_reasoning": false,
+      "verification_tier": "community",
+      "tee_attestation_url": null,
+      "protocols": [
+        "openai-chat",
+        "openai-responses",
+        "anthropic-messages"
+      ],
+      "supports_encryption": true,
+      "verified": false
+    },
+    {
+      "service_id": "qwen/qwen4-35b-a3b",
+      "context_length": 262144,
+      "max_output_tokens": 16384,
+      "pricing_nusd": {
+        "input": 80,
+        "cache_read": 5,
+        "cache_write": 80,
+        "output": 450,
+        "long_context_threshold": 0
+      },
+      "supports_tools": true,
+      "supports_reasoning": true,
+      "verification_tier": "community",
+      "tee_attestation_url": null,
+      "protocols": [
+        "openai-chat",
+        "openai-responses",
+        "anthropic-messages"
+      ],
+      "supports_encryption": true,
+      "verified": false
+    }
+  ],
+  "workloads": [
+    {
+      "id": "W1",
+      "workload": "Quick chat",
+      "total_input": 1000,
+      "cached_included": 0,
+      "output": 500,
+      "fresh_channel_estimates": {
+        "Qwen/Qwen3-8B": {
+          "nanodollars": 200000,
+          "stroops": 2000
+        },
+        "qwen/qwen4-35b-a3b": {
+          "nanodollars": 305000,
+          "stroops": 3050
+        }
+      },
+      "title": "Quick chat",
+      "work_items": [
+        "B02",
+        "C01"
+      ]
+    },
+    {
+      "id": "W2",
+      "workload": "Code audit",
+      "total_input": 16000,
+      "cached_included": 0,
+      "output": 4000,
+      "fresh_channel_estimates": {
+        "Qwen/Qwen3-8B": {
+          "exclusion": "context",
+          "all_exclusions": [
+            "context"
+          ]
+        },
+        "qwen/qwen4-35b-a3b": {
+          "nanodollars": 3080000,
+          "stroops": 30800
+        }
+      },
+      "title": "Code audit",
+      "work_items": [
+        "A02",
+        "B02",
+        "B03"
+      ]
+    },
+    {
+      "id": "W3",
+      "workload": "Agent loop",
+      "total_input": 100000,
+      "cached_included": 70000,
+      "output": 15000,
+      "fresh_channel_estimates": {
+        "Qwen/Qwen3-8B": {
+          "exclusion": "context",
+          "all_exclusions": [
+            "context",
+            "output"
+          ]
+        },
+        "qwen/qwen4-35b-a3b": {
+          "nanodollars": 9500000,
+          "stroops": 95000
+        }
+      },
+      "title": "Agent loop",
+      "work_items": [
+        "B02",
+        "C01",
+        "C09"
+      ]
+    },
+    {
+      "id": "W4",
+      "workload": "Agent loop cold",
+      "total_input": 100000,
+      "cached_included": 0,
+      "output": 15000,
+      "fresh_channel_estimates": {
+        "Qwen/Qwen3-8B": {
+          "exclusion": "context",
+          "all_exclusions": [
+            "context",
+            "output"
+          ]
+        },
+        "qwen/qwen4-35b-a3b": {
+          "nanodollars": 14750000,
+          "stroops": 147500
+        }
+      },
+      "title": "Agent loop cold",
+      "work_items": [
+        "B02",
+        "C01",
+        "C09"
+      ]
+    }
+  ],
+  "routing": [
+    {
+      "id": "R01",
+      "workload": "W1",
+      "requirements": {},
+      "synthetic_overrides": {},
+      "expected_eligible_service_ids": [
+        "Qwen/Qwen3-8B",
+        "qwen/qwen4-35b-a3b"
+      ],
+      "assertion": "Two different models. Each has one seller. The comparison must not claim two sellers for the same model.",
+      "title": "Two choices, one seller each",
+      "work_items": [
+        "A01",
+        "A05"
+      ]
+    },
+    {
+      "id": "R02",
+      "workload": "W2",
+      "requirements": {},
+      "synthetic_overrides": {},
+      "expected_eligible_service_ids": [
+        "qwen/qwen4-35b-a3b"
+      ],
+      "assertion": "20,000 total tokens exceed the first offer’s 16,384-token context.",
+      "title": "Exclude a model without enough context",
+      "work_items": [
+        "A01",
+        "A02",
+        "B02"
+      ]
+    },
+    {
+      "id": "R03",
+      "workload": "W3",
+      "requirements": {},
+      "synthetic_overrides": {},
+      "expected_eligible_service_ids": [
+        "qwen/qwen4-35b-a3b"
+      ],
+      "assertion": "Both the context and output limits of Qwen3 are too small.",
+      "title": "Check context and output together",
+      "work_items": [
+        "A01",
+        "A02",
+        "B02"
+      ]
+    },
+    {
+      "id": "R04",
+      "workload": "W1",
+      "requirements": {
+        "reasoning": true
+      },
+      "synthetic_overrides": {},
+      "expected_eligible_service_ids": [
+        "qwen/qwen4-35b-a3b"
+      ],
+      "assertion": "Every visible recommendation, including the cheapest estimate, respects reasoning.",
+      "title": "Honor reasoning throughout",
+      "work_items": [
+        "A01",
+        "A02"
+      ]
+    },
+    {
+      "id": "R05",
+      "workload": "W1",
+      "requirements": {
+        "verified_tee": true
+      },
+      "synthetic_overrides": {},
+      "expected_eligible_service_ids": [],
+      "assertion": "No verified route. Show exclusions and no price winner.",
+      "title": "No verified hardware",
+      "work_items": [
+        "A01",
+        "A04"
+      ]
+    },
+    {
+      "id": "R06",
+      "workload": "W1",
+      "requirements": {
+        "verified_tee": true
+      },
+      "synthetic_overrides": {
+        "qwen/qwen4-35b-a3b": {
+          "linked_evidence": true,
+          "verified": false
+        }
+      },
+      "expected_eligible_service_ids": [],
+      "assertion": "A hardware string and a document link alone never satisfy verified execution.",
+      "title": "A link cannot establish verified hardware",
+      "work_items": [
+        "A03",
+        "A04",
+        "G04"
+      ]
+    },
+    {
+      "id": "R07",
+      "workload": "W1",
+      "requirements": {
+        "tools": true
+      },
+      "synthetic_overrides": {},
+      "expected_eligible_service_ids": [
+        "Qwen/Qwen3-8B",
+        "qwen/qwen4-35b-a3b"
+      ],
+      "assertion": "A claim of tool support is sufficient for this discovery test. An end-to-end client badge needs additional evidence.",
+      "title": "Discover advertised tool support",
+      "work_items": [
+        "A01",
+        "D02",
+        "E03"
+      ]
+    },
+    {
+      "id": "R08",
+      "workload": "W1",
+      "requirements": {
+        "tools": true
+      },
+      "synthetic_overrides": {
+        "Qwen/Qwen3-8B": {
+          "supports_tools": null
+        }
+      },
+      "expected_eligible_service_ids": [
+        "qwen/qwen4-35b-a3b"
+      ],
+      "assertion": "Capability unknown cannot pass a strict tool requirement.",
+      "title": "Exclude unknown tool support",
+      "work_items": [
+        "A01",
+        "D01",
+        "E03"
+      ]
+    },
+    {
+      "id": "R09",
+      "workload": "W1",
+      "requirements": {
+        "service_id": "Qwen/Qwen3-8B",
+        "reasoning": true
+      },
+      "synthetic_overrides": {},
+      "expected_eligible_service_ids": [],
+      "assertion": "Pinned service remains empty. No default model substitution.",
+      "title": "A pinned model becomes incompatible",
+      "work_items": [
+        "A01",
+        "A08",
+        "B04"
+      ]
+    },
+    {
+      "id": "R10",
+      "workload": "W2",
+      "requirements": {
+        "max_output_nusd_per_token": 300
+      },
+      "synthetic_overrides": {},
+      "expected_eligible_service_ids": [],
+      "assertion": "The cheaper model cannot fit. The remaining model exceeds the ceiling.",
+      "title": "No offer below the price ceiling",
+      "work_items": [
+        "A01",
+        "A02",
+        "C01"
+      ]
+    },
+    {
+      "id": "R11",
+      "workload": "W1",
+      "requirements": {
+        "max_output_nusd_per_token": 240
+      },
+      "synthetic_overrides": {},
+      "expected_eligible_service_ids": [
+        "Qwen/Qwen3-8B"
+      ],
+      "assertion": "A price equal to a ceiling is allowed.",
+      "title": "Allow a price exactly at the ceiling",
+      "work_items": [
+        "A01",
+        "C01"
+      ]
+    },
+    {
+      "id": "R12",
+      "workload": "W1",
+      "requirements": {},
+      "synthetic_overrides": {
+        "clock_offset_seconds": 600
+      },
+      "expected_eligible_service_ids": [],
+      "assertion": "Both captured offers expired. Keep the draft, disable dispatch and offer a refresh.",
+      "title": "Recheck a quote after ten minutes",
+      "work_items": [
+        "A06",
+        "B03"
+      ]
+    },
+    {
+      "id": "R13",
+      "workload": "W1",
+      "requirements": {
+        "encrypted": true
+      },
+      "synthetic_overrides": {
+        "Qwen/Qwen3-8B": {
+          "supports_encryption": false
+        }
+      },
+      "expected_eligible_service_ids": [
+        "qwen/qwen4-35b-a3b"
+      ],
+      "assertion": "A paid encrypted request excludes a plaintext seller and the entire free relay.",
+      "title": "Require encryption",
+      "work_items": [
+        "A03",
+        "B04",
+        "B05"
+      ]
+    },
+    {
+      "id": "R14",
+      "workload": "W1",
+      "requirements": {
+        "required_protocol": "anthropic-messages"
+      },
+      "synthetic_overrides": {},
+      "expected_eligible_service_ids": [
+        "Qwen/Qwen3-8B",
+        "qwen/qwen4-35b-a3b"
+      ],
+      "assertion": "Both recorded listings advertise this protocol. Protocol fit is evaluated separately from working tool support.",
+      "title": "Two offers advertise the Messages protocol",
+      "work_items": [
+        "A01",
+        "D01",
+        "D02"
+      ]
+    }
+  ],
+  "meter": [
+    {
+      "id": "M01",
+      "type": "recorded_rates",
+      "service": "Qwen/Qwen3-8B",
+      "rates": {
+        "input": 80,
+        "cache_read": 10,
+        "cache_write": 80,
+        "output": 240,
+        "long_context_threshold": 0
+      },
+      "usage": [
+        1000,
+        0,
+        0,
+        500,
+        0
+      ],
+      "turn_nusd": 200000,
+      "title": "Quick chat at recorded rates",
+      "work_items": [
+        "B02",
+        "C01",
+        "C03"
+      ]
+    },
+    {
+      "id": "M02",
+      "type": "recorded_rates",
+      "service": "qwen/qwen4-35b-a3b",
+      "rates": {
+        "input": 80,
+        "cache_read": 5,
+        "cache_write": 80,
+        "output": 450,
+        "long_context_threshold": 0
+      },
+      "usage": [
+        30000,
+        70000,
+        0,
+        15000,
+        0
+      ],
+      "turn_nusd": 9500000,
+      "title": "Agent loop with cached input",
+      "work_items": [
+        "B02",
+        "C01",
+        "C03"
+      ]
+    },
+    {
+      "id": "M03",
+      "type": "synthetic_usage",
+      "service": "qwen/qwen4-35b-a3b",
+      "rates": {
+        "input": 80,
+        "cache_read": 5,
+        "cache_write": 80,
+        "output": 450,
+        "long_context_threshold": 0
+      },
+      "usage": [
+        100,
+        20,
+        5,
+        70,
+        30
+      ],
+      "turn_nusd": 53500,
+      "title": "Read, write, visible and reasoning tokens",
+      "work_items": [
+        "C01",
+        "C03",
+        "C04"
+      ]
+    },
+    {
+      "id": "M04",
+      "type": "synthetic_threshold",
+      "service": "fixture-only",
+      "rates": {
+        "input": 90,
+        "cache_read": 15,
+        "cache_write": 125,
+        "output": 300,
+        "long_context_threshold": 1000,
+        "long_context": {
+          "input": 150,
+          "cache_read": 25,
+          "cache_write": 170,
+          "output": 450
+        }
+      },
+      "usage": [
+        750,
+        200,
+        50,
+        40,
+        10
+      ],
+      "turn_nusd": 91750,
+      "title": "At the context pricing threshold",
+      "work_items": [
+        "C01",
+        "D04"
+      ]
+    },
+    {
+      "id": "M05",
+      "type": "synthetic_threshold",
+      "service": "fixture-only",
+      "rates": {
+        "input": 90,
+        "cache_read": 15,
+        "cache_write": 125,
+        "output": 300,
+        "long_context_threshold": 1000,
+        "long_context": {
+          "input": 150,
+          "cache_read": 25,
+          "cache_write": 170,
+          "output": 450
+        }
+      },
+      "usage": [
+        751,
+        200,
+        50,
+        40,
+        10
+      ],
+      "turn_nusd": 148650,
+      "title": "One input token above the threshold",
+      "work_items": [
+        "C01",
+        "D04"
+      ]
+    }
+  ],
+  "meter_field_order": [
+    "fresh_input",
+    "cache_read",
+    "cache_write",
+    "visible_output",
+    "reasoning"
+  ],
+  "channels": [
+    {
+      "id": "V01",
+      "scenario": "One checked short reply",
+      "lock": 500000,
+      "turn_nusd": [
+        200000
+      ],
+      "cumulative_stroops": [
+        2000
+      ],
+      "settled": 2000,
+      "seller": 1950,
+      "fee": 50,
+      "released": 498000,
+      "title": "One checked short reply",
+      "work_items": [
+        "C03",
+        "C04",
+        "C06"
+      ]
+    },
+    {
+      "id": "V02",
+      "scenario": "Two short replies, one final settlement",
+      "lock": 500000,
+      "turn_nusd": [
+        200000,
+        200000
+      ],
+      "cumulative_stroops": [
+        2000,
+        4000
+      ],
+      "settled": 4000,
+      "seller": 3900,
+      "fee": 100,
+      "released": 496000,
+      "title": "Two short replies, one final settlement",
+      "work_items": [
+        "C03",
+        "C04",
+        "C06"
+      ]
+    },
+    {
+      "id": "V03",
+      "scenario": "Synthetic turns below one stroop. Channel rounding only",
+      "lock": 500000,
+      "turn_nusd": [
+        21,
+        55,
+        24,
+        1
+      ],
+      "cumulative_stroops": [
+        1,
+        1,
+        1,
+        2
+      ],
+      "settled": 2,
+      "seller": 2,
+      "fee": 0,
+      "released": 499998,
+      "title": "Synthetic turns below one stroop. Channel rounding only",
+      "work_items": [
+        "C01",
+        "C03",
+        "C04"
+      ]
+    },
+    {
+      "id": "V04",
+      "scenario": "Two-model offline adapter fixture, illustrative lock",
+      "lock": 500000,
+      "turn_nusd": [
+        101660,
+        1412200
+      ],
+      "cumulative_stroops": [
+        1017,
+        15139
+      ],
+      "settled": 15139,
+      "seller": 14761,
+      "fee": 378,
+      "released": 484861,
+      "title": "Two-model offline adapter fixture, illustrative lock",
+      "work_items": [
+        "C04",
+        "E07",
+        "P03"
+      ]
+    },
+    {
+      "id": "V05",
+      "scenario": "Refund finalized before seller submits voucher",
+      "lock": 500000,
+      "turn_nusd": [
+        200000
+      ],
+      "cumulative_stroops": [
+        2000
+      ],
+      "settled": 0,
+      "seller": 0,
+      "fee": 0,
+      "released": 500000,
+      "title": "Refund finalized before seller submits voucher",
+      "work_items": [
+        "C06",
+        "C07",
+        "E08"
+      ]
+    },
+    {
+      "id": "V06",
+      "scenario": "Seller settles after close request and before refund",
+      "lock": 500000,
+      "turn_nusd": [
+        200000
+      ],
+      "cumulative_stroops": [
+        2000
+      ],
+      "settled": 2000,
+      "seller": 1950,
+      "fee": 50,
+      "released": 498000,
+      "title": "Seller settles after close request and before refund",
+      "work_items": [
+        "C06",
+        "C07",
+        "E07"
+      ]
+    }
+  ],
+  "behavior": [
+    {
+      "id": "U01",
+      "events": "Policy accepted → wallet setup → price rises above approved maximum",
+      "expected": "No dispatch. Preserve draft. Review new maximum.",
+      "title": "Price changes during wallet setup",
+      "work_items": [
+        "A06",
+        "A08",
+        "B04",
+        "C01"
+      ]
+    },
+    {
+      "id": "U02",
+      "events": "Exact seller selected → tool client changed → selected seller lacks protocol",
+      "expected": "Explain incompatibility. No silent selection of the first service ID.",
+      "title": "Client change would lose the chosen seller",
+      "work_items": [
+        "A07",
+        "A08",
+        "D01"
+      ]
+    },
+    {
+      "id": "U03",
+      "events": "Encrypted paid conversation → free relay selected",
+      "expected": "Start a fresh relay chat. No protected history sent. Show exposure.",
+      "title": "Switch from encrypted chat to the free relay",
+      "work_items": [
+        "A03",
+        "B04",
+        "B05",
+        "C10"
+      ]
+    },
+    {
+      "id": "U04",
+      "events": "Attachment in included earlier relay turn → web search enabled",
+      "expected": "Suppress search at the buyer and relay. Do not use an attachment as a search query.",
+      "title": "Search with a file in earlier history",
+      "work_items": [
+        "B05"
+      ]
+    },
+    {
+      "id": "U05",
+      "events": "Stop after output → another request carries an unpaid receipt",
+      "expected": "Display interrupted delivery, preserve authorized exposure, validate receipt and account at most once. No implicit replay.",
+      "title": "An unpaid bill arrives after Stop",
+      "work_items": [
+        "C05",
+        "D04"
+      ]
+    },
+    {
+      "id": "U06",
+      "events": "Two channels active → one settles",
+      "expected": "The settled channel is closed while the other remains recoverable regardless of wallet-wide counts.",
+      "title": "Two locks and only one closed",
+      "work_items": [
+        "C04",
+        "C07"
+      ]
+    },
+    {
+      "id": "U07",
+      "events": "First voucher for channel → second voucher for same channel → duplicate final event",
+      "expected": "Deduplicate by event identity. Report the latest settled total once.",
+      "title": "Duplicate ledger event",
+      "work_items": [
+        "C06",
+        "F03"
+      ]
+    },
+    {
+      "id": "U08",
+      "events": "RPC cannot locate an earlier transaction in its retained window",
+      "expected": "Check current contract state or historical source. Keep unknown status until resolved. No automatic resubmission.",
+      "title": "Ledger history gap",
+      "work_items": [
+        "C06",
+        "F02",
+        "F03"
+      ]
+    },
+    {
+      "id": "U09",
+      "events": "Tool budget 100000 stroops → concurrent holds of 60000 each",
+      "expected": "Exactly one admitted. Remaining 40000. On a checked spend of 20000 the new remaining amount is 80000.",
+      "title": "Two requests race for one budget",
+      "work_items": [
+        "D03",
+        "D04"
+      ]
+    },
+    {
+      "id": "U10",
+      "events": "Unknown upstream cost → process restarts across UTC boundary",
+      "expected": "Preserve hold in original window until reconciled. Do not count it as a buyer payment.",
+      "title": "A hold survives a restart at midnight",
+      "work_items": [
+        "F04",
+        "P03"
+      ]
+    },
+    {
+      "id": "U11",
+      "events": "Seller receives an upstream usage estimate without valid final counts",
+      "expected": "Do not issue a paid receipt from the estimate. Keep operator charge separately reconcilable.",
+      "title": "Upstream reports estimated usage only",
+      "work_items": [
+        "P03",
+        "E03"
+      ]
+    },
+    {
+      "id": "U12",
+      "events": "A second seller appears for same service ID on page two",
+      "expected": "Model count stays one. Distinct seller count becomes two. Do not certify independent failure domains from keys alone.",
+      "title": "Another seller on a later page",
+      "work_items": [
+        "A05",
+        "B08"
+      ]
+    }
+  ],
+  "seller_scenarios": [
+    {
+      "id": "S01",
+      "model": "Qwen/Qwen3-8B",
+      "capture_utc": "2026-12-28T23:00:10Z",
+      "sampled_tokens_per_s": 30,
+      "output_nusd_per_token": 240,
+      "daily_hours": 24,
+      "utilization_pct": 50,
+      "output_tokens_per_day": 1296000,
+      "gross_nusd": 311040000,
+      "net_daily_test_usdc_display": "0.303264",
+      "title": "Qwen3 at 30 tokens/s",
+      "work_items": [
+        "E04"
+      ]
+    },
+    {
+      "id": "S02",
+      "model": "qwen/qwen4-35b-a3b",
+      "capture_utc": "2026-12-28T23:00:10Z",
+      "sampled_tokens_per_s": 173.9,
+      "output_nusd_per_token": 450,
+      "daily_hours": 24,
+      "utilization_pct": 50,
+      "output_tokens_per_day": 7512480,
+      "gross_nusd": 3380616000,
+      "net_daily_test_usdc_display": "3.296101",
+      "title": "Qwen4 at 173.9 tokens/s",
+      "work_items": [
+        "E04"
+      ]
+    },
+    {
+      "id": "S03",
+      "model": "qwen/qwen4-35b-a3b",
+      "capture_utc": "2026-12-29T00:00:18Z",
+      "sampled_tokens_per_s": 78.7,
+      "output_nusd_per_token": 450,
+      "daily_hours": 24,
+      "utilization_pct": 50,
+      "output_tokens_per_day": 3399840,
+      "gross_nusd": 1529928000,
+      "net_daily_test_usdc_display": "1.491680",
+      "title": "Qwen4 at 78.7 tokens/s",
+      "work_items": [
+        "E04"
+      ]
+    }
+  ],
+  "pilot_holds": [
+    {
+      "id": "H01",
+      "scenario": "Short text request",
+      "serialized_body_bytes": 600,
+      "input_bound": 4696,
+      "requested_max_output": 128,
+      "kind": "text",
+      "expected": {
+        "gpt-6.2-sol": {
+          "hold_micro_usd": 2995,
+          "concurrent_budget_units_if_no_releases": 1001
+        },
+        "claude-opus-5.5": {
+          "hold_micro_usd": 14973,
+          "concurrent_budget_units_if_no_releases": 333
+        }
+      },
+      "title": "Short text request",
+      "work_items": [
+        "P01",
+        "P02",
+        "F04"
+      ]
+    },
+    {
+      "id": "H02",
+      "scenario": "Largest body at 4,096 output",
+      "serialized_body_bytes": 24576,
+      "input_bound": 28672,
+      "requested_max_output": 4096,
+      "kind": "text",
+      "expected": {
+        "gpt-6.2-sol": {
+          "hold_micro_usd": 25908,
+          "concurrent_budget_units_if_no_releases": 115
+        },
+        "claude-opus-5.5": {
+          "hold_micro_usd": 129536,
+          "concurrent_budget_units_if_no_releases": 38
+        }
+      },
+      "title": "Largest body at 4,096 output",
+      "work_items": [
+        "P02",
+        "P03",
+        "F04"
+      ]
+    },
+    {
+      "id": "H03",
+      "scenario": "One byte over the input bound",
+      "serialized_body_bytes": 24577,
+      "input_bound": 28673,
+      "requested_max_output": 4096,
+      "kind": "text",
+      "expected": {
+        "gpt-6.2-sol": {
+          "exclusion": "context"
+        },
+        "claude-opus-5.5": {
+          "exclusion": "context"
+        }
+      },
+      "title": "One byte over the input bound",
+      "work_items": [
+        "P02",
+        "D01"
+      ]
+    },
+    {
+      "id": "H04",
+      "scenario": "A tool is requested",
+      "serialized_body_bytes": 600,
+      "input_bound": 4696,
+      "requested_max_output": 128,
+      "kind": "tool",
+      "expected": {
+        "gpt-6.2-sol": {
+          "exclusion": "text_only"
+        },
+        "claude-opus-5.5": {
+          "exclusion": "text_only"
+        }
+      },
+      "title": "A tool is requested",
+      "work_items": [
+        "P01",
+        "D01"
+      ]
+    },
+    {
+      "id": "H05",
+      "scenario": "An image is attached",
+      "serialized_body_bytes": 600,
+      "input_bound": 4696,
+      "requested_max_output": 128,
+      "kind": "image",
+      "expected": {
+        "gpt-6.2-sol": {
+          "exclusion": "text_only"
+        },
+        "claude-opus-5.5": {
+          "exclusion": "text_only"
+        }
+      },
+      "title": "An image is attached",
+      "work_items": [
+        "P01",
+        "D01"
+      ]
+    },
+    {
+      "id": "H06",
+      "scenario": "Only 15 output tokens requested",
+      "serialized_body_bytes": 600,
+      "input_bound": 4696,
+      "requested_max_output": 15,
+      "kind": "text",
+      "expected": {
+        "gpt-6.2-sol": {
+          "exclusion": "min_output"
+        },
+        "claude-opus-5.5": {
+          "hold_micro_usd": 13674,
+          "concurrent_budget_units_if_no_releases": 365
+        }
+      },
+      "title": "Only 15 output tokens requested",
+      "work_items": [
+        "P01",
+        "P02",
+        "D01"
+      ]
+    }
+  ]
+}

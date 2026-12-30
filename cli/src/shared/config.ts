@@ -1,5 +1,19 @@
 /** Stellar Testnet defaults, amounts and addresses that every part of the CLI uses. */
 
+const CIRCLE_TESTNET = {
+  networkPassphrase: "Test SDF Network ; September 2015",
+  tokenContractId: "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+  assetCode: "USDC",
+  assetIssuer: "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
+} as const;
+
+/** The currency of a reviewed market profile cannot change with a shell's legacy defaults. */
+export function isMarketNetwork(network: NetworkConfig): boolean {
+  return network.networkPassphrase === CIRCLE_TESTNET.networkPassphrase &&
+    network.tokenContractId === CIRCLE_TESTNET.tokenContractId && network.assetCode === CIRCLE_TESTNET.assetCode &&
+    network.assetIssuer === CIRCLE_TESTNET.assetIssuer;
+}
+
 export const TESTNET_DEFAULTS = {
   rpcUrl:
     process.env.STARCAST_RPC_URL?.trim() ||
@@ -12,16 +26,16 @@ export const TESTNET_DEFAULTS = {
   networkPassphrase:
     process.env.STARCAST_NETWORK_PASSPHRASE?.trim() ||
     process.env.BITS_NETWORK_PASSPHRASE?.trim() ||
-    "Test SDF Network ; September 2015",
+    CIRCLE_TESTNET.networkPassphrase,
   /** Stellar Asset Contract of the token every deposit, price, stake and bond is paid in. */
   tokenContractId:
     process.env.STARCAST_TOKEN_CONTRACT_ID?.trim() ||
-    "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+    CIRCLE_TESTNET.tokenContractId,
   /** Classic asset behind `tokenContractId`; wallets need a trustline to it. Default: Circle's Testnet USDC. */
-  assetCode: process.env.STARCAST_ASSET_CODE?.trim() || "USDC",
+  assetCode: process.env.STARCAST_ASSET_CODE?.trim() || CIRCLE_TESTNET.assetCode,
   assetIssuer:
     process.env.STARCAST_ASSET_ISSUER?.trim() ||
-    "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
+    CIRCLE_TESTNET.assetIssuer,
   /** USDC a wallet the CLI creates buys with its Friendbot XLM. */
   walletUsdcTarget: 50,
   /** Most test XLM a wallet setup may spend per USDC bought. */

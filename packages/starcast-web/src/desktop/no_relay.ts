@@ -6,6 +6,7 @@ import type { FreeRelayHook } from "../hooks/useFreeRelay.js";
  */
 export const NO_RELAY: FreeRelayHook = {
   models: [],
+  globalCapReached: false,
   search: null,
   loading: false,
   allowance: () => null,

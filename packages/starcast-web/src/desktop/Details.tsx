@@ -1,11 +1,13 @@
-import { memo, useEffect, useRef } from "react";
-import { amount, number } from "../components/format.js";
+import { memo, useEffect, useRef, useSyncExternalStore } from "react";
+import { amount, number, shorten } from "../components/format.js";
+import { exactNusd, statuses } from "../lib/activity_views.js";
 import type { DirectoryOffering, OfferingTelemetry } from "../lib/directory.js";
 import type { ChatThread } from "../lib/chat.js";
 import { billed, lastReply } from "./files.js";
 import { factsOf, modelName } from "./models.js";
 import { exact } from "./money.js";
 import { Facts } from "./parts.js";
+import { services } from "./services.js";
 import { SettleResults, type Settling, useHeldBy } from "./settling.js";
 
 interface DetailsProps {
@@ -18,11 +20,15 @@ interface DetailsProps {
   receiptId: string | null;
   settling: Settling;
   onSaveReceipts: () => void;
+  onActivity: (messageId?: string) => void;
 }
 
 export const Details = memo(function Details(props: DetailsProps) {
   const { chat, offerings, telemetry, settling, receiptId } = props;
   const receipts = billed(chat.messages);
+  const { activity } = services();
+  const { entries } = useSyncExternalStore(activity.subscribe, activity.getSnapshot);
+  const requests = entries.filter(e => e.threadId === chat.id && e.client === "desktop" && e.source === "chat");
   const last = lastReply(chat.messages);
   const seller = receipts.at(-1)?.receipt.sellerAddress ?? offerings.find(({ id }) => id === chat.offeringId)?.sellerAddress ?? null;
   const offering = offerings.find((item) => item.sellerAddress === seller && item.offering.service_id === last?.model);
@@ -45,7 +51,7 @@ export const Details = memo(function Details(props: DetailsProps) {
         <Facts rows={[
           ["Cost", `${amount(cost)} USDC`],
           ["Tokens", number(tokens)],
-          ["Encrypted", encrypted === answers.length ? "End to end" : encrypted === 0 ? "No" : `${encrypted} of ${answers.length} replies`],
+          encrypted > 0 && encrypted === answers.length && ["Messages", "Encrypted"],
         ]} />
       </section>
       {last && (
@@ -53,22 +59,34 @@ export const Details = memo(function Details(props: DetailsProps) {
           <h3>Who answered</h3>
           <Facts rows={[
             ["Model", modelName(last.model)],
+            seller && ["Seller", shorten(seller)],
             facts && ["GPU", facts.gpu],
             facts?.speed && ["Speed", facts.speed],
             facts?.checks && ["Checks passed", facts.checks],
           ].filter(Boolean) as [string, string][]} />
-          {!facts && <p className="hint">This seller is offline now.</p>}
+          {!facts && <p className="hint">This offer is no longer listed.</p>}
         </section>
       )}
       <section>
         <h3>Payment</h3>
         <Facts rows={[["Held for this seller", held === null ? "–" : `${exact(held)} USDC`]]} />
-        <p className="hint">You pay only for the tokens you used. The rest comes back when it settles.</p>
+        <p className="hint">Ask each seller to collect the amount you approved and close their channels. To close just one, go to Activity.</p>
         <button type="button" className="btn" disabled={settling.isBlocked || props.lockedStroops === 0n} onClick={() => void settling.settle()}>
-          {settling.isRunning ? "Settling…" : "Settle Now"}
+          {settling.isRunning ? "Closing channels…" : "Pay Sellers and Close Channels"}
         </button>
         <SettleResults settling={settling} />
       </section>
+      {requests.length > 0 && (
+        <section>
+          <h3>Requests</h3>
+          {requests.map(entry => <button className="entry" type="button" key={entry.requestId}
+            aria-current={entry.messageId === receiptId} onClick={() => props.onActivity(entry.messageId)}>
+            <span>{statuses[entry.stage]}</span>
+            {entry.bill && entry.stage !== "disputed" && <b className="num">{exactNusd(BigInt(entry.bill.turnNusd))} USDC</b>}
+            <small>{entry.partial && "Partial · "}{shorten(entry.requestId)}</small>
+          </button>)}
+        </section>
+      )}
       {receipts.length > 0 && (
         <section>
           <h3>Receipts</h3>

@@ -12,14 +12,14 @@ const linked: Reason = {
   detail: "USDC moved directly between this buyer and seller outside Starcast, so their channels don’t count.",
 };
 const wash: Reason = {
-  label: "Circular payment guard",
-  detail: "The seller’s USDC found its way back to the buyer. Money that goes in a circle doesn’t earn points.",
+  label: "Circular payments",
+  detail: "The seller’s USDC went back to the buyer, so this payment didn’t earn points.",
 };
 
 const REASONS: Readonly<Record<string, Reason>> = {
   micro_channel_spam: {
-    label: "Micro-channel filter",
-    detail: "Tiny channels don’t earn points. A channel has to settle at least 0.005 USDC.",
+    label: "Below the minimum",
+    detail: "A channel must pay at least 0.005 USDC to earn points.",
   },
   circular_wash_loop: wash,
   direct_transfer_link: linked,
@@ -36,12 +36,12 @@ const REASONS: Readonly<Record<string, Reason>> = {
     detail: "An account’s transfer history couldn’t be read, so buyer and seller can’t be shown to be independent.",
   },
   fingerprint_failed: {
-    label: "Model fingerprint mismatch",
-    detail: "A probe got replies that don’t match the listed model. The seller earns nothing this epoch.",
+    label: "Model check failed",
+    detail: "A test reply didn’t match the listed model. The seller earns no points this week.",
   },
   quality_below_minimum: {
-    label: "Too many failed probes",
-    detail: "Sellers have to pass at least 80% of Secret Shopper probes to earn points in an epoch.",
+    label: "Too many failed checks",
+    detail: "Sellers must pass at least 80% of Starcast’s checks to earn points that week.",
   },
   // Shorter names for the same rules.
   wash_trade: wash,
@@ -52,11 +52,11 @@ const REASONS: Readonly<Record<string, Reason>> = {
   },
   unverified: {
     label: "Not measured yet",
-    detail: "Secret Shopper hasn’t measured this seller often enough to give full credit.",
+    detail: "Starcast hasn’t tested this seller often enough to award full points.",
   },
   forfeited: {
-    label: "Epoch forfeited",
-    detail: "The seller failed a check of the protocol and earns nothing for this epoch.",
+    label: "No points this week",
+    detail: "The seller failed a required check and lost this week’s points.",
   },
 };
 
@@ -67,7 +67,7 @@ export function explainReason(code: string, effect = "excluded"): Reason {
     label: words ? words[0]!.toUpperCase() + words.slice(1) : "Other rule",
     detail: effect === "forfeited"
       ? REASONS.forfeited!.detail
-      : "The protocol’s audit left these channels out of this epoch.",
+      : "These channels didn’t qualify for points that week.",
   };
 }
 
@@ -81,8 +81,8 @@ export interface EligibilityFlag {
 
 /** What a flag cost: so many channels, or everything. */
 export function describeEffect({ effect, channels }: Pick<EligibilityFlag, "effect" | "channels">): string {
-  if (effect === "forfeited") return "Epoch forfeited";
-  return channels === null ? "Whole epoch not counted" : `${plural(channels, "channel")} not counted`;
+  if (effect === "forfeited") return "No points this week";
+  return channels === null ? "Entire week excluded" : `${plural(channels, "channel")} not counted`;
 }
 
 /** The service lists each counterparty apart. People want to know how many channels each rule hit. */

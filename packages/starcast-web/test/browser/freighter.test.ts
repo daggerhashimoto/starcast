@@ -5,12 +5,13 @@ import { describe, test } from "node:test";
 import { Keypair, TransactionBuilder } from "@stellar/stellar-sdk";
 import type { Page } from "playwright";
 import { config } from "../testnet.js";
-import { button, choice, context, net, openPage, openVault, receipts, receiptsButton, say, walletAddress, walletButton } from "./harness.js";
+import { beginWallet, button, context, net, openPage, openVault, receipts, receiptsButton, say, walletAddress, walletButton } from "./harness.js";
 
 describe("Freighter", () => {
   /** What the extension puts into each page. Its answers come from `sign` below. */
-  const installFreighter = async (key: Keypair) => {
+  const installFreighter = async (key: Keypair, options: { network?: string; declineAt?: number; access?: Promise<void> } = {}) => {
     let windows = 0;
+    await context.exposeFunction("waitForAccess", () => options.access);
     await context.exposeFunction("signLikeFreighter", (xdr: string) => {
       windows += 1;
       const transaction = TransactionBuilder.fromXDR(xdr, config.networkPassphrase);
@@ -18,19 +19,23 @@ describe("Freighter", () => {
       return transaction.toXDR();
     });
     await context.addInitScript(
-      ({ publicKey, networkPassphrase }) => {
-        const page = window as unknown as { freighter: boolean; signLikeFreighter: (xdr: string) => Promise<string> };
+      ({ publicKey, networkPassphrase, declineAt }) => {
+        let submissions = 0;
+        const page = window as unknown as { freighter: boolean; waitForAccess: () => Promise<void>;
+          signLikeFreighter: (xdr: string) => Promise<string> };
         page.freighter = true;
         window.addEventListener("message", async ({ data }) => {
           if (data?.source !== "FREIGHTER_EXTERNAL_MSG_REQUEST") return;
           const answers: Record<string, () => Promise<object> | object> = {
             REQUEST_CONNECTION_STATUS: () => ({ isConnected: true }),
-            REQUEST_ACCESS: () => ({ publicKey }),
+            REQUEST_ACCESS: async () => { await page.waitForAccess(); return { publicKey }; },
             REQUEST_PUBLIC_KEY: () => ({ publicKey }),
             REQUEST_NETWORK_DETAILS: () => ({
               networkDetails: { network: "TESTNET", networkName: "Test Net", networkUrl: "", networkPassphrase },
             }),
-            SUBMIT_TRANSACTION: async () => ({
+            SUBMIT_TRANSACTION: async () => ++submissions === declineAt ? {
+              error: { code: -4, message: "Rejected" }, signedTransaction: "",
+            } : ({
               signedTransaction: await page.signLikeFreighter(data.transactionXdr),
               signerAddress: publicKey,
             }),
@@ -39,7 +44,7 @@ describe("Freighter", () => {
           window.postMessage({ source: "FREIGHTER_EXTERNAL_MSG_RESPONSE", messagedId: data.messageId, ...answer }, "*");
         });
       },
-      { publicKey: key.publicKey(), networkPassphrase: config.networkPassphrase },
+      { publicKey: key.publicKey(), networkPassphrase: options.network ?? config.networkPassphrase, declineAt: options.declineAt },
     );
     return () => windows;
   };
@@ -63,14 +68,15 @@ describe("Freighter", () => {
             const request = db.transaction(store).objectStore(store).getAll();
             request.onsuccess = () => resolve(request.result);
           });
+          // WebKit and Chromium enumerate the same permissions in different orders.
           stores[store] = entries.map((entry) => entry instanceof CryptoKey
-            ? { type: entry.type, algorithm: entry.algorithm.name, extractable: entry.extractable, usages: entry.usages } : entry);
+            ? { type: entry.type, algorithm: entry.algorithm.name, extractable: entry.extractable, usages: [...entry.usages].sort() } : entry);
         }
         db.close();
       }
       return { databases, items: Object.entries(localStorage), session: sessionStorage.length };
     });
-    const historyKey = { type: "secret", algorithm: "AES-GCM", extractable: false, usages: ["encrypt", "decrypt"] };
+    const historyKey = { type: "secret", algorithm: "AES-GCM", extractable: false, usages: ["decrypt", "encrypt"] };
     assert.deepEqual(stored.databases, { "starcast-v2": { "chat-history": [historyKey], "demo-wallet": [] } });
     assert.equal(stored.session, 0);
     for (const [name, value] of stored.items) {
@@ -90,7 +96,7 @@ describe("Freighter", () => {
       dialogs.push(dialog.type());
       await dialog.accept();
     });
-    await button(page, "Connect Freighter").click();
+    await beginWallet(page, "freighter");
     await button(page, "Deposit USDC to chat").click();
     const vault = page.getByRole("dialog", { name: "Wallet", exact: true });
     await vault.getByRole("heading", { name: "Freighter" }).waitFor();
@@ -117,10 +123,9 @@ describe("Freighter", () => {
     await page.reload();
     assert.deepEqual(dialogs, ["beforeunload"]);
     await button(page, "Connect").waitFor();
-    await choice(page, "Private").waitFor();
-    await button(page, "Connect Freighter").click();
+    await beginWallet(page, "freighter");
     await walletButton(page).getByText("0.25 USDC").waitFor();
-    await page.locator(".composer-bar").getByText("End-to-end encrypted", { exact: true }).waitFor();
+    await page.locator(".composer-bar").getByText("Encrypted", { exact: true }).waitFor();
     await openVault(page);
     await vault.getByRole("heading", { name: "Freighter" }).waitFor();
     assert.equal(await walletAddress(vault), key.publicKey());
@@ -129,9 +134,9 @@ describe("Freighter", () => {
     assert.deepEqual(net.writes, ["deposit", "approve_module", "rotate_signing_key"]);
     assert.notEqual(net.ledger.getBuyer(key.publicKey())!.buyerPkHex, sessionKey);
     await receiptsButton(page).click();
-    await button(receipts(page), "Settle channels").click();
-    await receipts(page).getByText(/^The key that opened this channel is gone\. Request a close/).waitFor();
-    await button(receipts(page), "Reclaim channel").waitFor();
+    await button(receipts(page), "Pay sellers and close channels").click();
+    await receipts(page).getByText(/^The signing key for this channel is no longer available\. Request closure now/).waitFor();
+    await button(receipts(page), "Review refund options").waitFor();
     await button(receipts(page), "Close drawer").click();
     await say(page, "three");
     assert.equal(windows(), 3);
@@ -143,10 +148,91 @@ describe("Freighter", () => {
     assert.ok(await page.evaluate(() => window.dispatchEvent(new Event("beforeunload", { cancelable: true }))));
   });
 
+  test("a refused second signature leaves a funded buyer able to withdraw or retry approval without a second deposit", async () => {
+    net.addSeller();
+    const key = Keypair.random();
+    net.fund(key.publicKey(), 10_000_000n);
+    await installFreighter(key, { declineAt: 2 });
+    const page = await openPage();
+    await beginWallet(page, "freighter");
+    await button(page, "Deposit USDC to chat").click();
+    const drawer = page.getByRole("dialog", { name: "Wallet", exact: true });
+    await drawer.getByLabel("USDC", { exact: true }).fill("0.3010023");
+    await button(drawer, "Deposit").click();
+    await drawer.getByText(/Your deposit went through.*retry approval/).waitFor();
+    await drawer.getByText("Not approved", { exact: true }).waitFor();
+    assert.deepEqual(net.writes, ["deposit"]);
+    assert.ok(await button(drawer, "Withdraw").isEnabled());
+    await button(drawer, "Approve this session").click();
+    await drawer.getByText("Approved", { exact: true }).waitFor();
+    assert.deepEqual(net.writes, ["deposit", "approve_module"]);
+    net.moduleFrozen = true;
+    await button(drawer, "Refresh").click();
+    await drawer.getByText("Frozen", { exact: true }).waitFor();
+    assert.ok(await button(drawer, "Deposit").isDisabled());
+    const input = drawer.getByLabel("USDC", { exact: true });
+    await input.fill("0.302");
+    assert.ok(await button(drawer, "Withdraw").isDisabled());
+    await drawer.getByText("Testnet contracts").click();
+    await drawer.getByTitle(config.depositsContract).waitFor();
+    for (const width of [1440, 390, 320]) {
+      await page.setViewportSize({ width, height: 720 });
+      assert.ok(await drawer.locator(".drawer-scroll").evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    }
+    await button(drawer, "Use available amount · 0.3010023 USDC").click();
+    assert.equal(await input.inputValue(), "0.3010023");
+    await button(drawer, "Withdraw").click();
+    await drawer.getByText("Withdrew 0.3010023 USDC").waitFor();
+    assert.deepEqual(net.writes, ["deposit", "approve_module", "withdraw"]);
+    assert.equal(net.ledger.getBuyer(key.publicKey())!.availableStroops, 0n);
+  });
+
+  test("after a failed demo, Enter during Freighter connection cannot queue a paid send", async () => {
+    const seller = net.addSeller();
+    const key = Keypair.random();
+    net.fund(key.publicKey());
+    net.ledger.deposit(key.publicKey(), Buffer.from(key.rawPublicKey()).toString("hex"), 2_000_000n);
+    net.ledger.approveModule(key.publicKey());
+    let allow = () => {};
+    const access = new Promise<void>(resolve => { allow = resolve; });
+    await installFreighter(key, { access });
+    const page = await openPage();
+    net.trouble = call => call === "get_buyer"
+      ? Response.json({ jsonrpc: "2.0", error: { code: -1, message: "unavailable" } }) : undefined;
+    await beginWallet(page);
+    await page.getByRole("region", { name: "Wallet setup" }).getByRole("alert").waitFor();
+    net.trouble = () => undefined;
+    const message = page.getByLabel("Message", { exact: true });
+    try {
+      await button(page, "Connect Freighter").click();
+      await walletButton(page).getByText("Connecting…").waitFor();
+      await message.fill("Review manually");
+      await message.press("Enter");
+      assert.equal(await page.getByText("Sends once your wallet is ready").count(), 0);
+    } finally { allow(); }
+    await walletButton(page).getByText("0.20 USDC").waitFor();
+    await page.getByRole("region", { name: "Wallet setup" }).waitFor({ state: "detached" });
+    assert.equal(seller.requests.length, 0);
+    assert.equal(await message.inputValue(), "Review manually");
+    await message.press("Enter");
+    await page.getByText("You said: Review manually", { exact: true }).waitFor();
+    assert.deepEqual(seller.model.prompts, ["Review manually"]);
+    assert.equal(seller.requests.filter(request => request.op === "infer").length, 1);
+  });
+
+  test("a wrong network tells the buyer to reconnect on Testnet without requesting a signature", async () => {
+    const windows = await installFreighter(Keypair.random(), { network: "unrelated fixture" });
+    const page = await openPage();
+    await beginWallet(page, "freighter");
+    await page.getByText(/Switch Freighter to Stellar Testnet and reconnect/).waitFor();
+    assert.equal(windows(), 0);
+    assert.deepEqual(net.writes, []);
+  });
+
   test("is asked for in words when it is missing", async () => {
     const page = await openPage();
-    await button(page, "Connect Freighter").click();
+    await beginWallet(page, "freighter");
     const alert = page.getByRole("region", { name: "Wallet setup" }).getByRole("alert");
-    await alert.getByText("Freighter was not found. Install the extension and load the page again.", { exact: true }).waitFor();
+    await alert.getByText("Can’t find Freighter. Install or enable the extension, then reload this page.", { exact: true }).waitFor();
   });
 });

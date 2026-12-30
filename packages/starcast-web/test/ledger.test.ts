@@ -7,7 +7,7 @@ import { toBase64 } from "../src/lib/bytes.js";
 import { Ed25519Signer } from "../src/lib/ed25519.js";
 import { LedgerError, StarcastLedger, type TransactionSigner } from "../src/lib/soroban.js";
 import { FakeTestnet, config } from "./testnet.js";
-import { ask, readAll } from "./support.js";
+import { ask, MemoryStorage, readAll } from "./support.js";
 import { BrowserBuyerChannel } from "../src/lib/channel.js";
 import { verifyManifest } from "../src/lib/manifest.js";
 import { createWireDomain } from "../src/lib/wire.js";
@@ -53,6 +53,7 @@ describe("reading", () => {
       usdcStroops: null,
       account: null,
       moduleApproved: false,
+      moduleFrozen: false,
     });
   });
 
@@ -82,6 +83,28 @@ describe("reading", () => {
 });
 
 describe("the vault", () => {
+  test("a later freeze or a permission outage stops new locks without hiding funds or preventing an exit", async () => {
+    net.fund(signer.address, 10_000_000n);
+    await ledger.deposit(signer, key.publicKeyHex, 2_000_000n);
+    await ledger.approveModule(signer);
+    net.moduleFrozen = true;
+    const status = await ledger.getVaultStatus(signer.address);
+    assert.equal(status.moduleApproved, true);
+    assert.equal(status.moduleFrozen, true);
+    await assert.rejects(ledger.checkNewLocks(), failsWith("module_frozen"));
+    await assert.rejects(ledger.deposit(signer, key.publicKeyHex, 2_000_000n), failsWith("module_frozen"));
+    await ledger.withdraw(signer, 1_000_000n);
+    net.trouble = call => ["is_module_frozen", "is_module_approved"].includes(call) ? "offline" : undefined;
+    const uncertain = await ledger.getVaultStatus(signer.address);
+    assert.equal(uncertain.moduleApproved, null);
+    assert.equal(uncertain.moduleFrozen, null);
+    assert.equal(uncertain.account?.availableStroops, 1_000_000n);
+    await assert.rejects(ledger.checkNewLocks());
+    await ledger.withdraw(signer, 1_000_000n);
+    assert.equal((await ledger.getBuyer(signer.address))!.availableStroops, 0n);
+    assert.deepEqual(net.writes, ["deposit", "approve_module", "withdraw", "withdraw"]);
+  });
+
   test("deposit, approve, withdraw and bump the nonce", async () => {
     net.fund(signer.address, 10_000_000n);
     assert.match(await ledger.deposit(signer, key.publicKeyHex, 2_000_000n), /^[0-9a-f]{64}$/);
@@ -94,6 +117,7 @@ describe("the vault", () => {
       xlmStroops: 100_000_000_000n,
       usdcStroops: 8_500_000n,
       moduleApproved: true,
+      moduleFrozen: false,
       account: {
         address: signer.address,
         signingKeyHex: key.publicKeyHex,
@@ -174,6 +198,137 @@ describe("sending", () => {
     await assert.rejects(ledger.deposit(signer, key.publicKeyHex, 1_000_000n), failsWith("unconfirmed", false));
   });
 
+  test("a lost confirmation survives reload and can be checked without a second signature or blocking a withdrawal", async () => {
+    const storage = new MemoryStorage();
+    const make = () => new StarcastLedger(config, { fetch: net.fetch, sleep: async () => {}, transferStorage: storage });
+    const first = make();
+    net.trouble = call => call === "getTransaction" ? "offline" : undefined;
+    await assert.rejects(first.deposit(signer, key.publicKeyHex, 1_000_000n), failsWith("unconfirmed", false));
+    const next = make();
+    const [missing] = next.transfers!.list(signer.address);
+    assert.ok(missing);
+    assert.match(missing.hash, /^[0-9a-f]{64}$/);
+    assert.equal(missing.move, "deposit");
+    assert.equal(await next.checkTransfer(signer.address, missing), "unknown");
+    assert.equal(await next.checkTransfer("another-buyer", missing), "unknown");
+    const counting = { address: signer.address, signTransaction: async () => assert.fail("unexpected signature") };
+    await assert.rejects(next.deposit(counting, key.publicKeyHex, 1_000_000n), failsWith("unconfirmed", false));
+    net.trouble = () => undefined;
+    await next.withdraw(signer, 500_000n);
+    assert.deepEqual(net.writes, ["deposit", "withdraw"]);
+    assert.deepEqual(next.transfers!.list(signer.address), [missing]);
+    assert.equal(await next.checkTransfer(signer.address, missing), "confirmed");
+    assert.deepEqual(first.transfers!.list(signer.address), []);
+    assert.equal((await ledger.getBuyer(signer.address))!.availableStroops, 500_000n);
+    assert.deepEqual(net.writes, ["deposit", "withdraw"]);
+    assert.equal(storage.keys("starcast.v2.transfer.").length, 0);
+  });
+
+  for (const failure of ["ignored", "quota", "unavailable"] as const) {
+    test(`reminder storage (${failure}) requires approval before signing and permits withdrawal`, async () => {
+      const storage = new MemoryStorage();
+      if (failure === "unavailable") storage.getItem = () => { throw new Error("denied"); };
+      storage.setItem = () => {
+        if (failure !== "ignored") throw new Error("full");
+      };
+      let approved = false;
+      let reviewedHash = "";
+      const tracked = new StarcastLedger(config, {
+        fetch: net.fetch, sleep: async () => {}, transferStorage: storage,
+        confirmTemporaryTransfer: async ({ buyer, amount, transfer }) => {
+          assert.equal(buyer, signer.address);
+          assert.equal(amount, 123_456n);
+          assert.equal(transfer.move, "withdraw");
+          assert.match(transfer.hash, /^[0-9a-f]{64}$/);
+          reviewedHash = transfer.hash;
+          return approved;
+        },
+      });
+      const neverSign = { address: signer.address, signTransaction: async () => assert.fail("unexpected signature") };
+      await ledger.deposit(signer, key.publicKeyHex, 1_000_000n);
+      await assert.rejects(tracked.withdraw(neverSign, 123_456n), failsWith("reminder_unavailable"));
+      assert.deepEqual(net.writes, ["deposit"]);
+      assert.deepEqual(tracked.transfers!.list(signer.address), []);
+      approved = true;
+      net.trouble = call => call === "getTransaction" ? "offline" : undefined;
+      await assert.rejects(tracked.withdraw(signer, 123_456n), failsWith("unconfirmed"));
+      const row = { hash: reviewedHash, move: "withdraw" as const, temporary: true };
+      assert.deepEqual(tracked.transfers!.list(signer.address), [row]);
+      await assert.rejects(tracked.withdraw(neverSign, 123_456n), failsWith("unconfirmed"));
+      net.trouble = () => undefined;
+      assert.equal(await tracked.checkTransfer(signer.address, row), "confirmed");
+      assert.deepEqual(tracked.transfers!.list(signer.address), []);
+      assert.deepEqual(net.writes, ["deposit", "withdraw"]);
+      assert.equal((await tracked.getBuyer(signer.address))!.availableStroops, 876_544n);
+      assert.equal(await tracked.withdraw(signer, 123_456n), reviewedHash);
+    });
+  }
+
+  test("a different public reminder arriving during review stops the pending signature", async () => {
+    const storage = new MemoryStorage();
+    let pendingKey = "";
+    storage.setItem = key => { pendingKey = key; };
+    const tracked = new StarcastLedger(config, {
+      transferStorage: storage, fetch: net.fetch, sleep: async () => {},
+      confirmTemporaryTransfer: async () => {
+        storage.items.set(pendingKey, "b".repeat(64));
+        return true;
+      },
+    });
+    const neverSign = { address: signer.address, signTransaction: async () => assert.fail("unexpected signature") };
+    await assert.rejects(tracked.deposit(neverSign, key.publicKeyHex, 1_000_000n), failsWith("reminder_changed"));
+    assert.deepEqual(net.writes, []);
+    assert.deepEqual(tracked.transfers!.list(signer.address), [{ hash: "b".repeat(64), move: "deposit" }]);
+    assert.equal(storage.items.get(pendingKey), "b".repeat(64));
+  });
+
+  test("unrelated and inconsistent RPC confirmations leave the correct reminder in place", async () => {
+    const tracked = new StarcastLedger(config, { transferStorage: new MemoryStorage(), sleep: async () => {} });
+    const deposit = await tracked.deposit(signer, key.publicKeyHex, 1_000_000n);
+    const read = async (hash: string) => (await net.fetch(config.rpcUrl, { method: "POST",
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getTransaction", params: { hash } }),
+    })).json() as Promise<{ result: { status: string } }>;
+    const earlier = await read(deposit);
+    net.trouble = call => call === "getTransaction" ? Response.json(earlier) : undefined;
+    await assert.rejects(tracked.withdraw(signer, 250_000n), failsWith("unconfirmed"));
+    const [pending] = tracked.transfers!.list(signer.address);
+    assert.ok(pending);
+    assert.notEqual(pending.hash, deposit);
+    assert.equal(await tracked.checkTransfer(signer.address, pending), "unknown");
+    net.trouble = () => undefined;
+    const actual = await read(pending.hash);
+    for (const status of ["FAILED", "OTHER"]) {
+      net.trouble = call => call === "getTransaction"
+        ? Response.json({ ...actual, result: { ...actual.result, status } }) : undefined;
+      assert.equal(await tracked.checkTransfer(signer.address, pending), "unknown");
+      assert.deepEqual(tracked.transfers!.list(signer.address), [pending]);
+    }
+    net.trouble = () => undefined;
+    assert.equal(await tracked.checkTransfer(signer.address, pending), "confirmed");
+    assert.deepEqual(tracked.transfers!.list(signer.address), []);
+    const wrong = { move: "withdraw" as const, hash: deposit };
+    tracked.transfers!.start(signer.address, wrong);
+    assert.equal(await tracked.checkTransfer(signer.address, wrong), "unknown");
+    assert.deepEqual(tracked.transfers!.list(signer.address), [wrong]);
+    assert.deepEqual(net.writes, ["deposit", "withdraw"]);
+  });
+
+  test("an unknown transaction remains unresolved until independently checked and stale checks cannot erase a later hash", async () => {
+    const store = new MemoryStorage();
+    const tracked = new StarcastLedger(config, { transferStorage: store });
+    const a = { move: "withdraw" as const, hash: "a".repeat(64) };
+    const b = { ...a, hash: "b".repeat(64) };
+    tracked.transfers!.start(signer.address, a);
+    assert.equal(await tracked.checkTransfer(signer.address, a), "unknown");
+    assert.deepEqual(tracked.transfers!.list(signer.address), [a]);
+    tracked.transfers!.remove(signer.address, a);
+    tracked.transfers!.start(signer.address, b);
+    tracked.transfers!.remove(signer.address, a);
+    assert.deepEqual(tracked.transfers!.list(signer.address), [b]);
+    const scoped = new StarcastLedger({ ...config, depositsContract: config.channelsContract }, { transferStorage: store });
+    assert.deepEqual(scoped.transfers!.list(signer.address), []);
+  });
+
   test("a wallet cannot swap the transaction for another one", async () => {
     const other = signerOf(key);
     let first: string | undefined;
@@ -238,23 +393,69 @@ describe("a seller that is gone", () => {
   });
 
   test("the reserve comes back in two calls, with the waiting time in between", async () => {
-    const id = await openChannel();
-    const first = await ledger.reclaimChannel(signer, id);
+    const channelId = await openChannel();
+    const refund = { channelId, action: "refund", reservedStroops: 500_000n } as const;
+    const first = await ledger.reclaimChannel(signer, { ...refund, action: "close" });
     assert.equal(first.status, "waiting");
     assert.ok(first.status === "waiting" && first.secondsLeft > 800 && first.secondsLeft <= 900);
     // Too early: it signs nothing.
     const writes = net.writes.length;
-    assert.equal((await ledger.reclaimChannel(signer, id)).status, "waiting");
+    assert.equal((await ledger.reclaimChannel(signer, refund)).status, "waiting");
     assert.equal(net.writes.length, writes);
     net.ledger.sequence = first.status === "waiting" ? first.unlockLedger : 0;
-    assert.deepEqual(await ledger.reclaimChannel(signer, id), { status: "returned" });
+    assert.deepEqual(await ledger.reclaimChannel(signer, refund), { status: "returned" });
     assert.equal((await ledger.getBuyer(signer.address))!.availableStroops, 2_000_000n);
-    // Again is harmless.
-    assert.deepEqual(await ledger.reclaimChannel(signer, id), { status: "returned" });
+    // A second attempt cannot claim to have made the refund.
+    assert.deepEqual(await ledger.reclaimChannel(signer, refund), { status: "closed" });
   });
 
   test("a channel that was never opened has nothing to return", async () => {
-    assert.deepEqual(await ledger.reclaimChannel(signer, "cd".repeat(32)), { status: "returned" });
+    const intent = { channelId: "cd".repeat(32), action: "close", reservedStroops: 500_000n } as const;
+    assert.deepEqual(await ledger.reclaimChannel(signer, intent), { status: "absent" });
+  });
+
+  test("rejects another wallet before signing and refunds an expired active lock in one transaction", async () => {
+    const channelId = await openChannel();
+    const refund = { channelId, action: "refund", reservedStroops: 500_000n } as const;
+    const writes = net.writes.length;
+    await assert.rejects(ledger.reclaimChannel({ ...signer, address: net.sellers[0]!.signer.stellarAddress }, refund), failsWith("wrong_buyer"));
+    assert.equal(net.writes.length, writes);
+    net.ledger.sequence = (await ledger.getChannel(channelId))!.expiryLedger + 1;
+    assert.deepEqual(await ledger.reclaimChannel(signer, refund), { status: "returned" });
+    assert.equal(net.writes.length, writes + 1);
+    assert.equal((await ledger.getBuyer(signer.address))!.lockedStroops, 0n);
+  });
+
+  test("an outdated reserve or operation returns to review without asking the wallet to sign", async () => {
+    const channelId = await openChannel();
+    const close = { channelId, action: "close", reservedStroops: 500_000n } as const;
+    const refused = { ...signer, signTransaction: async () => assert.fail("unexpected signature") };
+    const writes = net.writes.length;
+    assert.deepEqual(await ledger.reclaimChannel(refused, { ...close, reservedStroops: 400_000n }), { status: "changed" });
+    assert.deepEqual(await ledger.reclaimChannel(refused, { ...close, action: "refund" }), { status: "changed" });
+    net.ledger.sequence = (await ledger.getChannel(channelId))!.expiryLedger + 1;
+    assert.deepEqual(await ledger.reclaimChannel(refused, close), { status: "changed" });
+    assert.deepEqual(await ledger.reclaimChannel(refused, { ...close, action: "refund", reservedStroops: 400_000n }), { status: "changed" });
+    assert.equal(net.writes.length, writes);
+    assert.equal(net.ledger.getChannel(channelId)!.status, "active");
+  });
+
+  test("a close landing at expiry never signs a refund on the buyer’s behalf", async () => {
+    const channelId = await openChannel();
+    const close = { channelId, action: "close", reservedStroops: 500_000n } as const;
+    const expiry = (await ledger.getChannel(channelId))!.expiryLedger;
+    net.ledger.sequence = expiry;
+    const writes = net.writes.length;
+    let signatures = 0;
+    const counting = { ...signer, signTransaction: (xdr: string) => { signatures++; return signer.signTransaction(xdr); } };
+    assert.deepEqual(await ledger.reclaimChannel(counting, close), { status: "waiting", unlockLedger: expiry + 1, secondsLeft: 0 });
+    assert.equal(signatures, 1);
+    assert.deepEqual(net.writes.slice(writes), ["request_close"]);
+    assert.equal(net.ledger.getChannel(channelId)!.status, "close_requested");
+    assert.equal(net.ledger.getBuyer(signer.address)!.lockedStroops, 500_000n);
+    assert.deepEqual(await ledger.reclaimChannel(counting, { ...close, action: "refund" }), { status: "returned" });
+    assert.equal(signatures, 2);
+    assert.deepEqual(net.writes.slice(writes), ["request_close", "finalize_timeout_close"]);
   });
 
   test("an early finalize is refused by its name", async () => {

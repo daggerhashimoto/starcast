@@ -1,4 +1,4 @@
-/* Starcast's glass catches mint light. Amber always calls attention to a warning or the relay. */
+/* Starcast's glass catches mint light. Amber calls attention to warnings. */
 :root {
   color-scheme: dark;
   --bg: #0b0e10;
@@ -31,7 +31,7 @@
   --bar: linear-gradient(90deg, #3f9a7c, #92f6d2 72%, #effff8);
   --glint: rgb(95 235 205 / .15);
 
-  /* The ribbon of the first visit. */
+  /* Mint glass on the chat canvas and page headings. */
   --rim-blend: screen;
   --rim-filter: none;
   --rim-opacity: 1;
@@ -58,7 +58,7 @@
 
   --rail-size: 288px;
   --chat-width: 756px;
-  --page-width: 1120px;
+  --page-width: 1080px;
   --page-pad: 40px;
   --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   --mono: Plex, ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;

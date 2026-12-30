@@ -1,6 +1,7 @@
 import { useId, useState } from "react";
 import type { ChatThread, V2ChatHook } from "../hooks/index.js";
 import { amount, plural } from "./format.js";
+import { RELAY_LABEL } from "./relayWords.js";
 import { billedMessages } from "./Receipts.js";
 import { isRelayId } from "../lib/free_relay.js";
 import { Icon } from "./StarcastIcon.js";
@@ -58,7 +59,7 @@ export function History({ chat, newChat, onSelect, collapse }: HistoryProps) {
       )}
       <div className="threads">
         {chat.chats.length === 0 ? (
-          <p className="no-threads">Your conversations will appear here.</p>
+          <p className="no-threads">Start a chat to see it here.</p>
         ) : threads.length === 0 ? <p className="no-match">No chats match “{query.trim()}”.</p> : (
           <ul aria-label="Chats">
             {threads.map((thread, index) => {
@@ -87,9 +88,10 @@ export function History({ chat, newChat, onSelect, collapse }: HistoryProps) {
                           {chat.streamingChatId === thread.id && <span className="dot busy" />}{thread.title}
                         </button>
                         <span className="thread-stats" id={details}>
-                          <span className="truncate" title={isFree ? "Free relay" : model}>{isFree ? "Free relay" : model}</span>
-                          <span>{plural(turns, "turn")}</span>
-                          {spent > 0 && <span title={`${amount(spent)} USDC`}><Money value={spent.toFixed(spent < 0.01 ? 6 : 4)} /> USDC</span>}
+                          <span className="truncate" title={isFree ? RELAY_LABEL : model}>
+                            {isFree ? RELAY_LABEL : model}</span>
+                          <span>{plural(turns, "prompt")}</span>
+                          {spent > 0 && <span><Money value={amount(spent)} /> USDC</span>}
                         </span>
                         <button type="button" className="icon-btn delete-thread" aria-label={`Delete ${thread.title}`}
                           onClick={() => setDeleting(thread.id)}><Icon name="remove" size={14} /></button>

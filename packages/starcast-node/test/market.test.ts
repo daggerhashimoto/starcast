@@ -98,7 +98,8 @@ test("the secret shopper lists a good seller, delists it when it turns bad, and 
   model.behaviour = "wrong";
   await probe();
   await probe();
-  assert.equal(await listed(), true, "two failures in a row are not enough");
+  assert.equal(quality().status, "listed", "two failures do not trip the circuit breaker");
+  assert.equal(await listed(), false, "a recent failed check withholds the public row immediately");
   await probe();
   assert.equal(quality().status, "suspended");
   assert.equal(quality().lastFailure, "wrong_answer");
@@ -156,7 +157,7 @@ test("a shopper without money says nothing about the seller", async (t) => {
   assert.ok(logs.some((line) => line.includes("needs a deposit")));
 });
 
-test("a shopper that runs out of money leaves listed sellers alone, for however long", async (t) => {
+test("an unfunded shopper preserves historical quality but the last pass eventually goes stale", async (t) => {
   const { quality, probe, listed, ledger, identities, model, node, clock } = await startProbedMarket(t);
   await probe();
   assert.equal(quality().status, "listed");
@@ -171,7 +172,7 @@ test("a shopper that runs out of money leaves listed sellers alone, for however 
   for (let i = 0; i < 50; i++) await probe();
   assert.equal(model.requests.length, 2);
   assert.deepEqual(quality(), before);
-  assert.equal(await listed(), true);
+  assert.equal(await listed(), false);
 });
 
 // --- Broken turns --------------------------------------------------------------
@@ -263,8 +264,8 @@ for (const [reason, makeUrgent] of [
 ] satisfies [string, (ledger: InMemoryLedger, buyer: string, id: string) => void][]) {
   test(`a running reply cannot hold up the settlement when ${reason}`, async (t) => {
     const folder = await mkdtemp(join(tmpdir(), "starcast-node-"));
-    t.after(() => rm(folder, { recursive: true }));
     const { ledger, node, model, connection } = await startMarket(t, { node: { store: new FileChannelStore(folder) } });
+    t.after(() => rm(folder, { recursive: true }));
     const buyer = fundedBuyer(ledger);
     const channel = openBuyerChannel(ledger, buyer, node.sellerId, node.sellerAddress);
     await readAll(await channel.infer(connection, ask("Hi"), pricing));
@@ -283,15 +284,15 @@ for (const [reason, makeUrgent] of [
     await waitFor(() => model.aborted === 1, "the model stops working");
     await reading;
     assert.equal(node.openChannels, 0);
-    assert.deepEqual(await readdir(folder), []);
+    assert.deepEqual((await readdir(folder)).sort(), ["seller-state.json", "seller.lock", "status.json"]);
   });
 }
 
 test("a channel that was refunded before it settled is reported and kept as a loss", async (t) => {
   const folder = await mkdtemp(join(tmpdir(), "starcast-node-"));
-  t.after(() => rm(folder, { recursive: true }));
   const store = new FileChannelStore(folder);
   const { ledger, node, connection, logs } = await startMarket(t, { node: { store } });
+  t.after(() => rm(folder, { recursive: true }));
   const buyer = fundedBuyer(ledger);
   const channel = openBuyerChannel(ledger, buyer, node.sellerId, node.sellerAddress);
   await readAll(await channel.infer(connection, ask("Hi"), pricing));
@@ -304,7 +305,7 @@ test("a channel that was refunded before it settled is reported and kept as a lo
   assert.ok(logs.includes(`Channel ${id} was refunded before voucher seq 1 (13 stroops) could settle`), logs.join("\n"));
   assert.ok(!logs.some((line) => line.startsWith("Closed channel")));
   assert.equal(node.openChannels, 0);
-  assert.deepEqual(await readdir(folder), [`${id}.refunded.json`]);
+  assert.deepEqual((await readdir(folder)).sort(), [`${id}.refunded.json`, "seller-state.json", "seller.lock", "status.json"]);
   assert.deepEqual(await store.load(), []);
   const ack = await channel.close(connection);
   assert.deepEqual([ack.status, ack.spent_stroops, ack.tx_hash], ["cancelled", "0", null]);
@@ -345,15 +346,15 @@ test("settlement is tried again after the ledger was unreachable", async (t) => 
 
 test("vouchers survive a restart of the node", async (t) => {
   const folder = await mkdtemp(join(tmpdir(), "starcast-node-"));
-  t.after(() => rm(folder, { recursive: true }));
   const { ledger, node, seller, model, connection, directoryUrl, clock } = await startMarket(t, {
     node: { store: new FileChannelStore(folder) },
   });
+  t.after(() => rm(folder, { recursive: true }));
   const channel = openBuyerChannel(ledger, fundedBuyer(ledger), node.sellerId, node.sellerAddress);
   const before = channel.prepareInfer(ask("Hi"), pricing);
   await readAll(await connection.infer(before));
   await node.stop({ settle: false });
-  assert.deepEqual(await readdir(folder), [`${channel.channelIdHex}.json`]);
+  assert.deepEqual((await readdir(folder)).sort(), [`${channel.channelIdHex}.json`, "seller-state.json", "status.json"]);
 
   const logs: string[] = [];
   const restarted = new StarcastNode({
@@ -375,7 +376,7 @@ test("vouchers survive a restart of the node", async (t) => {
   await restarted.stop();
   assert.equal(ledger.getChannel(channel.channelIdHex)!.status, "closed", "stopping settles");
   assert.equal((ledger.payouts.get(seller.stellarAddress) ?? 0n) + ledger.treasury, 26n);
-  assert.deepEqual(await readdir(folder), []);
+  assert.deepEqual((await readdir(folder)).sort(), ["seller-state.json", "status.json"]);
 });
 
 test("a direct node serves buyers at its own address", async (t) => {

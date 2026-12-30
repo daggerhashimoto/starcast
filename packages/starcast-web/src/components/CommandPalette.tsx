@@ -1,10 +1,13 @@
 import { type KeyboardEvent, type ReactNode, useEffect, useId, useRef, useState } from "react";
 import type { DirectoryHook, FreeRelayHook, V2ChatHook } from "../hooks/index.js";
-import { START_PROXY } from "./commands.js";
-import { isTee } from "./fleet.js";
-import { gpuName, gpuSpecs, number, rate } from "./format.js";
+import { proxyCommand } from "./commands.js";
+import { developerPort } from "../lib/selection.js";
+import { restrictions } from "../lib/market.js";
+import type { ActivityTab, View } from "../lib/navigation.js";
+import { hasTeeLink } from "./fleet.js";
+import { freeChoices } from "./relayWords.js";
+import { gpuName, gpuSpecs, number, providerSource, shorten } from "./format.js";
 import { fuzzyScore } from "./fuzzy.js";
-import { hasEncrypted, PLAINTEXT_HANDOFF } from "./ModelPicker.js";
 import { Icon, type IconName } from "./StarcastIcon.js";
 import { Encryption, RelayBadge, useModal } from "./ui.js";
 
@@ -12,6 +15,7 @@ interface Command {
   id: string;
   group: (typeof groups)[number];
   label: string;
+  seller?: string;
   /** Also found by these. */
   keywords?: string;
   icon: IconName;
@@ -23,7 +27,7 @@ interface Command {
   run: () => void | Promise<string>;
 }
 
-const groups = ["Switch model", "Go to", "Actions", "Chats"] as const;
+const groups = ["Go to", "Actions", "Activity sections", "Switch model", "Chats"] as const;
 
 export const shortcutKeys = /Mac|iPhone|iPad/.test(navigator.userAgent) ? "⌘K" : "Ctrl K";
 
@@ -33,7 +37,7 @@ interface CommandPaletteProps {
   directory: DirectoryHook;
   light: boolean;
   onClose: () => void;
-  navigate: (view: "chat" | "models" | "points" | "connect" | "sell") => void;
+  navigate: (view: View | `activity/${ActivityTab}`) => void;
   openVault: () => void;
   openReceipts: () => void;
   toggleTheme: () => void;
@@ -51,24 +55,31 @@ export function CommandPalette({
   const term = query.trim().toLowerCase();
 
   const commands: Command[] = [
-    ...directory.offerings.filter(item => item.isReachable).map((item): Command => ({
+    ...directory.offerings.filter(item => !directory.error && !restrictions(item, { encrypted: chat.requireE2ee }, Date.now()).length).map((item): Command => ({
       id: `model:${item.id}`,
       group: "Switch model",
       label: item.offering.service_id,
-      keywords: `${item.offering.aliases.join(" ")} ${gpuName(item)} ${gpuSpecs(item)} ${isTee(item) ? "tee" : ""}`,
+      seller: item.sellerAddress,
+      keywords: `${item.sellerAddress} ${item.sellerPk} ${item.offering.aliases.join(" ")} ${gpuName(item)} ${gpuSpecs(item)} ${hasTeeLink(item) ? "tee" : ""}`,
       icon: "model",
       isCurrent: item.id === chat.selectedOffering?.id,
-      handoff: !item.supportsE2ee && hasEncrypted(chat) ? PLAINTEXT_HANDOFF : "The next seller will receive this chat’s earlier messages.",
+      handoff: "Switching sellers starts a new chat. Your earlier messages stay here.",
       detail: (
         <>
-          <span className="command-hardware">{gpuName(item)}</span>
-          <span className="mono">{rate(item.offering.pricing_nusd.input)} / {rate(item.offering.pricing_nusd.output)}</span>
+          {(item.offering.hardware_hint || providerSource(item)) && <span className="command-hardware">{gpuName(item)}</span>}
           <Encryption active={item.supportsE2ee} />
         </>
       ),
-      run: () => { chat.selectModel(item.id); navigate("chat"); },
+      run: () => {
+        if (restrictions(item, { encrypted: chat.requireE2ee }, Date.now()).length) {
+          void directory.refresh();
+          return Promise.resolve("That offer is no longer available. Choose another seller.");
+        }
+        if (item.id !== chat.selectedOffering?.id) chat.selectModel(item.id);
+        return navigate("chat");
+      },
     })),
-    ...relay.models.map((model): Command => {
+    ...freeChoices(relay).map((model): Command => {
       const allowance = relay.allowance(model);
       return {
         id: `model:${model.id}`,
@@ -77,21 +88,25 @@ export function CommandPalette({
         keywords: `${model.model} free relay no wallet ${model.canSearch ? "web search" : ""}`,
         icon: "relay",
         isCurrent: model.id === chat.relayModel?.id,
-        handoff: "Encrypted messages of this chat stay out of the relay.",
+        handoff: "Free replies start a separate chat.",
         detail: (
           <>
             <span className="command-hardware">{allowance ? `${number(allowance.dailyTurns)} a day` : "Needs a wallet"}</span>
             <RelayBadge />
           </>
         ),
-        run: () => { chat.selectModel(model.id); navigate("chat"); },
+        run: () => { if (model.id !== chat.relayModel?.id) chat.selectModel(model.id); navigate("chat"); },
       };
     }),
     { id: "chat", group: "Go to", label: "Chat", icon: "stream", run: () => navigate("chat") },
-    { id: "models", group: "Go to", label: "Models", keywords: "gpu sellers prices", icon: "model", run: () => navigate("models") },
-    { id: "points", group: "Go to", label: "Points", keywords: "leaderboard epoch", icon: "benchmarks", run: () => navigate("points") },
-    { id: "connect", group: "Go to", label: "Connect your tools", keywords: "cursor codex claude sdk proxy", icon: "commands", run: () => navigate("connect") },
-    { id: "sell", group: "Go to", label: "Sell your GPU", keywords: "seller node earnings", icon: "orbit", run: () => navigate("sell") },
+    { id: "models", group: "Go to", label: "Market", keywords: "models gpu sellers prices", icon: "model", run: () => navigate("market") },
+    { id: "points", group: "Go to", label: "Points", keywords: "leaderboard rankings buyers sellers wallet week epoch audit", icon: "gem", run: () => navigate("points") },
+    { id: "sell", group: "Go to", label: "Sell", keywords: "capacity gpu seller node earnings", icon: "orbit", run: () => navigate("sell") },
+    { id: "connect", group: "Go to", label: "Developers", keywords: "connect your tools cursor codex claude sdk proxy", icon: "commands", run: () => navigate("developers") },
+    { id: "activity", group: "Go to", label: "Activity", keywords: "requests receipts evidence bills", icon: "ledger", run: () => navigate("activity") },
+    { id: "channels", group: "Activity sections", label: "Channels", keywords: "locked settle reclaim refund", icon: "voucher", run: () => navigate("activity/channels") },
+    { id: "payouts", group: "Activity sections", label: "Payouts", keywords: "seller fees earnings", icon: "wallet", run: () => navigate("activity/seller") },
+    { id: "network", group: "Activity sections", label: "Network", keywords: "settlements totals usage", icon: "network", run: () => navigate("activity/network") },
     { id: "new", group: "Actions", label: "New chat", icon: "compose", run: () => { chat.newChat(); navigate("chat"); } },
     { id: "vault", group: "Actions", label: "Open wallet", keywords: "vault deposit withdraw balance usdc", icon: "wallet", run: openVault },
     { id: "receipts", group: "Actions", label: "Open receipts", keywords: "channels settle reclaim", icon: "voucher", run: openReceipts },
@@ -101,15 +116,19 @@ export function CommandPalette({
     },
     {
       id: "e2ee", group: "Actions", label: "Require encryption", keywords: "toggle e2ee private plaintext",
-      icon: chat.requireE2ee ? "guard" : "exposed", detail: `${chat.requireE2ee ? "On" : "Off"}${chat.usesRelay ? ", paid GPUs only" : ""}`,
+      icon: "tune", detail: `${chat.requireE2ee ? "On" : "Off"}${chat.usesRelay ? ", paid offers only" : ""}`,
       run: () => chat.setRequireE2ee(!chat.requireE2ee),
     },
     {
       id: "proxy", group: "Actions", label: "Copy the proxy command", keywords: "cli terminal agent", icon: "commands",
-      run: () => navigator.clipboard.writeText(START_PROXY).then(
-        () => "Copied. Build the CLI first, as shown in Connect & sell.",
-        () => "Clipboard access is blocked. You can find the command in Connect & sell.",
-      ),
+      run: async () => {
+        const { port } = developerPort.getSnapshot();
+        if (port === null) return "Enter a valid local port in Developers before copying.";
+        try {
+          await navigator.clipboard.writeText(proxyCommand(port));
+          return "Copied. Run it in the folder with your downloaded profile.";
+        } catch { return "Clipboard access is blocked. You can find the command in Developers."; }
+      },
     },
     // Keep conversation titles out of the palette until someone searches for one.
     ...chat.chats.filter(thread => term && thread.title.toLowerCase().includes(term)).map((thread): Command => ({
@@ -157,24 +176,28 @@ export function CommandPalette({
     <dialog ref={ref} className="palette" aria-label="Command palette" onCancel={onClose}
       onClick={event => { if (event.target === event.currentTarget) onClose(); }}>
       <div className="palette-body">
-        <label className="palette-search">
+        <div className="palette-search">
           <Icon name="search" size={18} />
           <input type="text" role="combobox" aria-label="Search commands" aria-expanded aria-controls={listId}
             aria-activedescendant={current && optionId(current)} autoComplete="off" spellCheck={false} autoFocus
-            placeholder="Search chats, models, actions" value={query} onKeyDown={onKeyDown}
+            placeholder="Chats, models, actions" value={query} onKeyDown={onKeyDown}
             onChange={event => { setQuery(event.target.value); setActive(0); setStatus(""); }} />
-          <kbd>Esc</kbd>
-        </label>
+          <button type="button" className="icon-btn" aria-label="Close command palette" onClick={onClose}>
+            <kbd>Esc</kbd><Icon name="close" size={16} />
+          </button>
+        </div>
         <div className="palette-list" role="listbox" id={listId} aria-label="Commands" ref={list}>
           {shown.map(({ group, commands: some }) => (
             <div role="group" aria-label={group} key={group}>
               <div className="palette-group" aria-hidden="true">{group}</div>
               {some.map(command => (
                 <div role="option" key={command.id} id={optionId(command)} aria-selected={command === current}
-                  className="palette-option" onClick={() => void run(command)}
+                  className="palette-option" data-model={group === "Switch model"} onClick={() => void run(command)}
                   onPointerMove={() => setActive(flat.indexOf(command))}>
                   <Icon name={command.icon} size={17} />
-                  <span className="palette-label">{command.label}</span>
+                  <span className="palette-label">{command.label}
+                    {command.seller && <small title={command.seller}>Seller {shorten(command.seller)}</small>}
+                  </span>
                   {command.isCurrent && <Icon name="check" size={14} className="positive" label="In use" />}
                   {command.detail && <span className="palette-detail">{command.detail}</span>}
                 </div>

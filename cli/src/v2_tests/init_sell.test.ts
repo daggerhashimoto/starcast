@@ -9,7 +9,7 @@ import type { AddressInfo } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type TestContext, after, before, test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { Keypair, Networks, type Transaction, TransactionBuilder } from "@stellar/stellar-sdk";
 import { createNetworkConfig } from "../shared/config.js";
 import { programCommand, redactSecrets, shellQuote } from "../shared/safe_text.js";
@@ -150,12 +150,14 @@ function printedProxyArgs(out: string): string[] {
   return line.split(" ");
 }
 
-function runProgram(env: NodeJS.ProcessEnv, program: string, args: string[]): Promise<{ code: number; text: string }> {
+function runProgram(env: NodeJS.ProcessEnv, program: string, args: string[]): Promise<{
+  code: number; text: string; stdout: string; stderr: string;
+}> {
   return new Promise((resolve) => {
     // Not in the repository, where a path that was meant as something else could leave a file.
     const options = { env: { ...env, NO_COLOR: "1" }, cwd: env.STARCAST_STATE_DIR };
     execFile(program, args, options, (err, stdout, stderr) =>
-      resolve({ code: err ? Number(err.code) : 0, text: stdout + stderr }),
+      resolve({ code: err ? Number(err.code) : 0, text: stdout + stderr, stdout, stderr }),
     );
   });
 }
@@ -477,15 +479,22 @@ const BACKENDS: Record<LocalBackend, { routes: Record<string, unknown>; plugin: 
   },
 };
 
-const goldenConfig = (plugin: object) => ({
+const goldenConfig = (plugin: object, backend = "ollama") => {
+  const { offerings: [first] } = plugin as { offerings: { service_id: string; context_length?: number }[] };
+  const reported = backend === "vllm" ? 32_768 : backend === "sglang" ? 24_576 : backend === "lmstudio" ? 8_192 : null;
+  return {
   directory_url: "https://directory.0ai.run",
   chain: "stellar-testnet",
   channels_contract: CHANNELS,
   deposits_contract: DEPOSITS,
   rpc_url: "https://soroban-testnet.stellar.org",
   endpoint: { mode: "tunnel" },
-  plugins: [plugin],
-});
+  policy: { max_concurrent_turns: 1, max_open_channels: 12, min_reserve_stroops: "100000" },
+  onboarding: { version: 1, source: "local", backend, seller_address: null, reported_context: reported },
+  plugins: [{ ...plugin, offerings: [{ ...first, aliases: [`starcast/local/${first!.service_id}`],
+    supports_tools: false, context_length: first!.context_length ?? reported, max_output_tokens: 4096 }] }],
+  };
+};
 
 const startBackend = async (t: TestContext, backend: LocalBackend) =>
   `${await startServer(t, (route) => BACKENDS[backend].routes[route])}/v1`;
@@ -514,6 +523,29 @@ test("sell finds the model servers that answer, all at once", async (t) => {
   assert.deepEqual(await detectLocalServers({ baseUrls: nobody, timeoutMs: 200 }), []);
 });
 
+for (const backend of ["ollama", "lmstudio"] as const) {
+  test(`sell uses the loaded ${backend} context for discovery and refuses to advertise more`, async (t) => {
+    newStateDir(t);
+    const { model, routes } = BACKENDS[backend];
+    const base = await startServer(t, (route) => {
+      if (route === "/api/ps") return { models: [{ name: "other", context_length: 512 }, { name: model, context_length: 2048 }] };
+      if (route === "/api/v0/models") return { data: [{ id: model, loaded_context_length: 2048, max_context_length: 40_960 }] };
+      return routes[route];
+    }) + "/v1";
+    const probe = { baseUrls: { ...nobody, [backend]: base } };
+    const found = await sell({ discover: true, json: true }, { probe });
+    assert.equal(JSON.parse(found.out).servers[0].models[0].reported_context, 2048);
+    const args = { backend, model, "base-url": base, "context-length": "4096", "max-output": "512", json: true };
+    await assert.rejects(sell(args), /reported limit of 2048/);
+    const draft = await sell({ ...args, "context-length": "1024" });
+    const report = JSON.parse(draft.out);
+    assert.equal(report.reported_context, 2048);
+    assert.equal(report.offer.context_length, 1024);
+    assert.equal(draft.config, null);
+    assert.equal(fs.existsSync(draft.secretFile), false);
+  });
+}
+
 for (const [backend, { plugin }] of Object.entries(BACKENDS)) {
   test(`sell --write-only writes the config for ${backend}, and keeps the key to itself`, async (t) => {
     const dir = newStateDir(t);
@@ -522,7 +554,7 @@ for (const [backend, { plugin }] of Object.entries(BACKENDS)) {
     const base_url = await startBackend(t, backend as LocalBackend);
     const sold = await sell({ "write-only": true }, { probe: { baseUrls: { ...nobody, [backend]: base_url } } });
     assert.equal(sold.code, 0, sold.out);
-    assert.deepEqual(sold.config, goldenConfig({ ...plugin, base_url }));
+    assert.deepEqual(sold.config, goldenConfig({ ...plugin, base_url }, backend));
     checkNodeConfig(sold.config);
 
     const secret = fs.readFileSync(sold.secretFile, "utf8").trim();
@@ -550,6 +582,7 @@ test("sell takes an API with its key in the environment, and refuses to guess it
       offerings: [
         {
           service_id: "gpt-oss-120b",
+          aliases: [], supports_tools: false, max_output_tokens: 4096,
           pricing_nusd: { input: 150, cache_read: 30, cache_write: 150, output: 600 },
           context_length: 131_072,
         },
@@ -595,14 +628,18 @@ test("sell checks the installed node, starts it with the seller's key alone, and
      const { STARCAST_NODE_SECRET_FILE: file, STARCAST_NODE_SECRET: own, STARCAST_WALLET_SECRET: buyer } = process.env;
      const args = process.argv.slice(2);
      appendFileSync(${JSON.stringify(seen)}, JSON.stringify({ args, file, own, buyer }) + "\\n");
-     const { offerings } = JSON.parse(readFileSync(args[1], "utf8")).plugins[0];
-     if (args.includes("--check")) console.log(JSON.stringify({ offerings }, null, 2));
+     import { Keypair } from ${JSON.stringify(import.meta.resolve("@stellar/stellar-sdk"))};
+     const { plugins: [{ plugin, offerings }], chain, channels_contract } = JSON.parse(readFileSync(args[1], "utf8"));
+     const seller = Keypair.fromSecret(readFileSync(file, "utf8").trim()).publicKey();
+     if (args.includes("--check")) console.log(JSON.stringify({ version: 1, operation: "seller_check", seller, chain,
+       channels_contract, plugins: [{ plugin, health: { ok: true }, offerings }] }));
      else for (const status of ["pending", "listed"]) console.log("2026-12-26T00:00:00Z " + offerings[0].service_id + " is " + status + " in the directory");`,
   );
   process.env.STARCAST_WALLET_SECRET = Keypair.random().secret();
   t.after(() => delete process.env.STARCAST_WALLET_SECRET);
   const ollama = { backend: "ollama", "base-url": await startBackend(t, "ollama") };
-  const sold = await sell(ollama, { nodeProgram: program });
+  const approved = { publish: true, "confirm-rights": true };
+  const sold = await sell({ ...ollama, ...approved }, { nodeProgram: program });
   assert.equal(sold.code, 0, sold.out);
   const address = Keypair.fromSecret(readKeyFile(sold.secretFile)!).publicKey();
   const banner = `Seller ${address} | Chain stellar-testnet | Model qwen3:8b | E2EE active | Directory: https://directory.0ai.run | Waiting for Secret-Shopper probe...`;
@@ -610,18 +647,72 @@ test("sell checks the installed node, starts it with the seller's key alone, and
   assert.match(sold.out, /is pending in the directory\n.* is listed in the directory\nListed! Buyers can now use qwen3:8b on stellar-testnet\.$/);
   const calls = fs.readFileSync(seen, "utf8").trim().split("\n").map((line) => JSON.parse(line));
   assert.deepEqual(calls, [
-    { args: ["--config", sold.configFile, "--check"], file: sold.secretFile },
-    { args: ["--config", sold.configFile], file: sold.secretFile },
+    { args: ["--config", sold.configFile, "--check", "--json"], file: sold.secretFile },
+    { args: ["--config", sold.configFile, "--publish", "--confirm-rights"], file: sold.secretFile },
   ]);
 
-  const missing = await sell({}, { nodeProgram: null });
+  const missing = await sell(approved, { nodeProgram: null });
   assert.equal(missing.code, 1, "it was asked to start, and did not");
   assert.match(missing.out, /as it was[^]*not installed on this machine[^]*STARCAST_NODE_SECRET_FILE=.* starcast-node --config/);
 
   fs.writeFileSync(program, "process.exit(1);");
-  const broken = await sell({}, { nodeProgram: program });
+  const broken = await sell(approved, { nodeProgram: program });
   assert.equal(broken.code, 1);
   assert.match(broken.out, /nothing to sell/);
+
+  // Recovery must run without an upstream or account setup. It must also fail
+  // closed if the seller's existing state disappears between these two calls.
+  fs.writeFileSync(program, `
+    if (process.argv.includes("--check")) {
+      console.log(JSON.stringify({ operation: "seller_recovery", version: 1, seller: "${address}", chain: "stellar-testnet",
+        channels_contract: "${CHANNELS}", mode: "draining", open_channels: 1, pending_openings: 0 }));
+    } else {
+      const required = ["--publish", "--confirm-rights", "--require-state"];
+      if (!required.every((flag) => process.argv.includes(flag))) process.exit(1);
+    }`);
+  const restored = await sell(approved, { nodeProgram: program });
+  assert.equal(restored.code, 0, restored.out);
+  assert.match(restored.out, /Restoring seller controls and channels/);
+  assert.doesNotMatch(restored.out, /Account:|Waiting for Secret-Shopper|Listed!/);
+});
+
+test("publication requires a matching local report before Testnet account setup", async t => {
+  const dir = newStateDir(t);
+  const calls: string[] = [];
+  const url = await startServer(t, route => { calls.push(route); return 503; });
+  process.env.STARCAST_HORIZON_URL = url;
+  catchFriendbot(t, url);
+  const plan = { backend: "ollama", "base-url": await startBackend(t, "ollama"), publish: true, "confirm-rights": true };
+  const missing = await sell(plan);
+  assert.equal(missing.code, 1);
+  assert.match(missing.out, /not installed on this machine/);
+  assert.doesNotMatch(missing.out, /Account:|--publish/);
+  const program = path.join(dir, "check.mjs");
+  const { plugins: [plugin], chain, channels_contract } = JSON.parse(fs.readFileSync(missing.configFile, "utf8"));
+  const [offer] = plugin.offerings;
+  const report = { version: 1, operation: "seller_check", chain, channels_contract,
+    seller: Keypair.fromSecret(readKeyFile(missing.secretFile)!).publicKey() };
+  const healthy = { plugin: plugin.plugin, health: { ok: true }, offerings: [offer] };
+  const good = { ...report, plugins: [healthy] };
+  const rejected = [
+    { ...good, seller: Keypair.random().publicKey() },
+    { ...good, chain: "stellar-mainnet" },
+    { ...good, channels_contract: DEPOSITS },
+    { ...report, plugins: [{ ...healthy, health: { ok: false } }] },
+    { ...report, plugins: [{ ...healthy, offerings: [], diagnostic: offer }] },
+    { ...report, plugins: [{ ...healthy, offerings: [{ ...offer, service_id: "different" }] }] },
+    { ...report, plugins: [{ ...healthy, offerings: [{ ...offer, max_output_tokens: 1 }] }] },
+    { ...report, plugins: [{ ...healthy, offerings: [{ ...offer, pricing_nusd: { ...offer.pricing_nusd, input: 999 } }] }] },
+    { ...report, plugins: [{ ...healthy, offerings: [offer, offer] }] },
+  ];
+  for (const reply of ["process.exit(1)", 'console.log(\'{"service_id": "misleading"}\')',
+    ...rejected.map(row => `console.log(JSON.stringify(${JSON.stringify(row)}))`)]) {
+    fs.writeFileSync(program, reply);
+    const result = await sell(plan, { nodeProgram: program });
+    assert.equal(result.code, 1);
+    assert.match(result.out, /Account setup and publication were skipped/);
+    assert.deepEqual(calls, []);
+  }
 });
 
 test("sell puts a new config in place at once, and copies the old one first", (t) => {
@@ -669,10 +760,10 @@ test("sell prints commands that work with any path", async (t) => {
   const ollama = { backend: "ollama", "base-url": await startBackend(t, "ollama") };
   const written = await sell({ ...ollama, ...paths, "write-only": true });
   const start = /^Start it with: (.+)$/m.exec(written.out)![1];
-  assert.deepEqual(shellWords(start), ["starcast", "sell", "--config-out", configPath, "--secret-out", secretPath]);
-  const missing = await sell(paths, { nodeProgram: null });
+  assert.deepEqual(shellWords(start), ["starcast", "sell", "--config-out", configPath, "--secret-out", secretPath, "--publish", "--confirm-rights"]);
+  const missing = await sell({ ...paths, publish: true, "confirm-rights": true }, { nodeProgram: null });
   const node = /^ {2}(STARCAST_NODE_SECRET_FILE=.+)$/m.exec(missing.out)![1];
-  assert.deepEqual(shellWords(node), [`STARCAST_NODE_SECRET_FILE=${secretPath}`, "starcast-node", "--config", configPath]);
+  assert.deepEqual(shellWords(node), [`STARCAST_NODE_SECRET_FILE=${secretPath}`, "starcast-node", "--config", configPath, "--check"]);
   assert.equal(shellQuote("/plain/path-1.json"), "/plain/path-1.json");
 
   // In a checkout, the node is not on the PATH either.
@@ -711,7 +802,7 @@ test("sell keeps Mainnet apart: its own key, and never by accident", async (t) =
   const keys = () => fs.readdirSync(path.join(dir, "node")).filter((name) => name.endsWith(".secret")).sort();
   const ollama = { backend: "ollama", "base-url": await startBackend(t, "ollama") };
   const testnet = await sell({ ...ollama, "write-only": true });
-  assert.match(testnet.out, /^Start it with: starcast sell$/m);
+  assert.match(testnet.out, /^Start it with: starcast sell --publish --confirm-rights$/m);
   const testnetKey = readKeyFile(testnet.secretFile);
   assert.deepEqual(keys(), ["seller.secret"]);
 
@@ -726,7 +817,7 @@ test("sell keeps Mainnet apart: its own key, and never by accident", async (t) =
   };
   const made = await sell({ ...ollama, ...mainnet, ...network });
   assert.equal(made.code, 0, made.out);
-  assert.match(made.out, /^Start it with: starcast sell --chain stellar-mainnet$/m);
+  assert.match(made.out, /^Start it with: starcast sell --chain stellar-mainnet --publish --confirm-rights$/m);
   assert.match(made.out, /Mainnet has a key of its own now\..*--secret-out .*seller\.secret$/m);
   assert.deepEqual(keys(), ["seller-mainnet.secret", "seller.secret"]);
   const mainnetKey = readKeyFile(path.join(dir, "node", "seller-mainnet.secret"))!;
@@ -814,7 +905,7 @@ test("the command line: init, the proxy command it prints, and sell", async (t) 
   assert.doesNotMatch(proxy.text, /no option|must be|Pass --|no wallet/);
   assert.ok(status.text.includes(address), "vault uses the wallet that init made");
   assert.equal(sold.code, 0, sold.text);
-  assert.ok(sold.text.includes(`Start it with: node ${ENTRY} sell\n`), sold.text);
+  assert.ok(sold.text.includes(`Start it with: node ${ENTRY} sell --publish --confirm-rights\n`), sold.text);
   const sellerSecret = readKeyFile(path.join(dir, "node", "seller.secret"))!;
   assert.ok(!sold.text.includes(sellerSecret));
   assert.match(sellHelp.text, /Usage: starcast sell/);
@@ -917,4 +1008,117 @@ test("no command repeats a secret key that was pasted in the wrong place", async
     assert.match(system.text, /S…/);
     assertNoSecret(system.text, secret, "a system error");
   }
+});
+
+test("the Sell page can redirect discovery, plans and local checks without capturing diagnostics", async (t) => {
+  const dir = newStateDir(t);
+  // Supply the default Ollama discovery endpoint without probing anything on the host.
+  const preload = path.join(dir, "discovery.mjs");
+  fs.writeFileSync(preload, `
+    const routes = ${JSON.stringify(BACKENDS.ollama.routes)};
+    globalThis.fetch = async input => {
+      const url = new URL(input);
+      const reply = url.origin === "http://127.0.0.1:11434" && routes[url.pathname];
+      return reply ? Response.json(reply) : new Response(null, { status: 404 });
+    };
+  `);
+  const env = { HOME: dir, PATH: dir, STARCAST_STATE_DIR: dir, NODE_OPTIONS: "--import=" + pathToFileURL(preload).href };
+  const discovery = await run(env, "sell", "--discover", "--json");
+  assert.equal(discovery.code, 0);
+  assert.equal(JSON.parse(discovery.stdout).servers[0].models[0].service_id, "qwen3:8b");
+  assert.doesNotMatch(discovery.stderr, /seller_discovery/);
+
+  const draft = [
+    "sell", "--chain", "stellar-testnet", "--source", "local", "--backend", "ollama", "--model", "qwen3:8b",
+    "--context-length", "4096", "--max-output", "512", "--concurrency", "1", "--max-channels", "12",
+    "--min-reserve", "100000", "--price-in", "80", "--price-out", "240", "--cache-read", "16", "--cache-write", "80",
+  ];
+  const plan = await run(env, ...draft, "--dry-run", "--json");
+  assert.equal(plan.code, 0);
+  const report = JSON.parse(plan.stdout);
+  assert.equal(report.kind, "seller_plan");
+  assert.equal(report.offer.service_id, "qwen3:8b");
+  assert.deepEqual(report.tests, []);
+  assert.doesNotMatch(plan.stderr, /seller_plan/);
+
+  // The node can return a useful report with a failing exit status. Only its stdout belongs in the file.
+  fs.writeFileSync(path.join(dir, "starcast-node"), `
+    if (!["sell", "--test-local", "--json", "--confirm-rights"].every(arg => process.argv.includes(arg))) process.exit(2);
+    const report = ${JSON.stringify(report)};
+    const passed = !process.argv.includes("--tools");
+    report.offer.supports_tools = !passed;
+    report.tests.push({
+      service_id: "qwen3:8b", source: "local_test", passed, checked_at: new Date().toISOString(),
+      encrypted: passed, streaming: passed, meter: passed, repository: passed, repeated: passed, cancelled: passed,
+      tools: passed ? "not_requested" : "failed", measured_requests: passed ? 3 : 0,
+      output_tokens_per_second: null, simulated_stroops: "0"
+    });
+    console.error("local check diagnostic");
+    console.log(JSON.stringify(report, null, 2));
+    process.exitCode = passed ? 0 : 1;
+  `);
+  for (const tools of [false, true]) {
+    const checked = await run(env, ...draft, ...(tools ? ["--tools"] : []), "--test-local", "--confirm-rights", "--json");
+    assert.equal(checked.code, tools ? 1 : 0);
+    const data = JSON.parse(checked.stdout);
+    assert.equal(data.kind, "seller_plan");
+    assert.equal(data.tests[0].passed, !tools);
+    assert.equal(data.offer.supports_tools, tools);
+    assert.match(checked.stderr, /local check diagnostic/);
+    assert.doesNotMatch(checked.stderr, /seller_plan/);
+  }
+  const rejected = await run(env, ...draft, "--test-local", "--json");
+  assert.equal(rejected.code, 1);
+  assert.equal(rejected.stdout, "");
+  assert.match(rejected.stderr, /--confirm-rights/);
+  assert.equal(fs.existsSync(path.join(dir, "node")), false);
+});
+
+test("seller discovery and a matching advanced plan are sanitized previews and require explicit release", async (t) => {
+  const dir = newStateDir(t);
+  const base = await startBackend(t, "ollama");
+  const probe = { baseUrls: { ...nobody, ollama: base } };
+  const inventory = await sell({ discover: true, json: true }, { probe });
+  assert.equal(JSON.parse(inventory.out).servers[0].models[0].service_id, "qwen3:8b");
+  const plan = await sell({
+    backend: "ollama", source: "local", model: "qwen3:8b", "price-in": "80", "price-out": "240",
+    "cache-read": "16", "cache-write": "80", "long-threshold": "2048", "long-in": "160",
+    "long-out": "480", "long-read": "32", "long-write": "160", "context-length": "4096", "max-output": "512",
+    concurrency: "2", "max-channels": "8", "min-reserve": "120000", tools: true, json: true,
+  }, { probe });
+  const data = JSON.parse(plan.out);
+  assert.equal(data.kind, "seller_plan");
+  assert.deepEqual(data.policy, { max_open_channels: 8, max_concurrent_turns: 2, min_reserve_stroops: "120000" });
+  assert.equal(data.offer.max_output_tokens, 512);
+  assert.equal(data.offer.pricing_nusd.long_context.output, 480);
+  assert.equal(data.offer.supports_tools, true);
+  assert.deepEqual([data.published, data.paid_probe, data.tests.length], [false, false, 0]);
+  assert.doesNotMatch(plan.out, /base_url|127\.0\.0\.1|secret|api_key|data_dir/);
+  await assert.rejects(sell({ publish: true }), /--confirm-rights/);
+  await assert.rejects(sell({ "test-local": true }), /--confirm-rights/);
+  await assert.rejects(sell({ publish: true, "confirm-rights": true, "dry-run": true }), /one seller operation/);
+  await assert.rejects(sell({ backend: "ollama", "long-in": "10" }, { probe }), /threshold/);
+  await assert.rejects(sell({ backend: "ollama", "seller-address": "wrong" }, { probe }), /settlement address/);
+  assert.deepEqual(fs.readdirSync(dir), []);
+});
+
+test("seller readiness checks fee balance, account binding and trustline authorization independently from buyer setup", async (t) => {
+  newStateDir(t);
+  const seller = Keypair.random();
+  const line = { asset_code: "USDC", asset_issuer: USDC_ISSUER, balance: "0.0000000", is_authorized: true };
+  const native = { asset_type: "native", balance: "0.0000000" };
+  const body = { account_id: seller.publicKey(), sequence: "1", balances: [native, line] };
+  process.env.STARCAST_HORIZON_URL = await startServer(t, () => body);
+  const check = (publishing: boolean) => prepareTestnetAccount(seller, {
+    network: createNetworkConfig(), log: () => {}, seller: publishing,
+  });
+  assert.equal(await check(false), 0n);
+  await assert.rejects(check(true), /needs XLM/);
+  native.balance = "100.0";
+  line.is_authorized = false;
+  await assert.rejects(check(true), /not authorized/);
+  line.is_authorized = true;
+  assert.equal(await check(true), 0n);
+  body.account_id = Keypair.random().publicKey();
+  await assert.rejects(check(true), /another settlement account/);
 });

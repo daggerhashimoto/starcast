@@ -1,0 +1,262 @@
+{
+  "scope": "Read-only public snapshots. UTC. Starcast on Stellar Testnet. No account data. This is an offline record, not live inventory.",
+  "prism_commit": "7a27a5e5ef9a7273cbcaa7b1df4614a08a897a50",
+  "starcast": {
+    "sources": [
+      "https://directory.0ai.run/v1/offerings",
+      "https://directory.0ai.run/v1/telemetry/quality",
+      "https://directory.0ai.run/v1/health",
+      "https://starcast-gateway.0ai.run/api/mpp/info"
+    ],
+    "generated_utc": "2026-12-28T23:00:10Z",
+    "directory_health": {
+      "ok": true,
+      "protocol_version": 2,
+      "settlement_chain": "stellar-testnet",
+      "probing": true,
+      "testnet_faucet": true,
+      "sellers": 2,
+      "sellers_online": 2,
+      "tunnels": 2,
+      "offerings": {
+        "listed": 2,
+        "pending": 0,
+        "suspended": 0
+      }
+    },
+    "relay_models": 5,
+    "signed_verified_by_prism": 2,
+    "expired_rejected_in_replay_after_10_min": 2,
+    "book": [
+      {
+        "service_id": "Qwen/Qwen3-8B",
+        "aliases": [
+          "qwen3-8b",
+          "Qwen/Qwen3-8B-FP8"
+        ],
+        "protocols": [
+          "openai-chat",
+          "openai-responses",
+          "anthropic-messages"
+        ],
+        "modality": "text",
+        "verification_tier": "community",
+        "context_length": 16384,
+        "max_output_tokens": 8192,
+        "pricing_nusd": {
+          "input": 80,
+          "cache_read": 10,
+          "cache_write": 80,
+          "output": 240,
+          "long_context_threshold": 0
+        },
+        "supports_tools": true,
+        "supports_reasoning": false,
+        "hardware_hint": {
+          "gpu": "NVIDIA L4",
+          "vram_gb": 24,
+          "quantization": "fp8"
+        },
+        "tee_attestation_url": null,
+        "last_probe_utc": "2026-12-28T22:44:03Z",
+        "probe_age_seconds": 967,
+        "rolling_passes": 20,
+        "rolling_sample": 20,
+        "reported_ttft_ms": 375,
+        "reported_tokens_per_second": 30
+      },
+      {
+        "service_id": "qwen/qwen4-35b-a3b",
+        "aliases": [
+          "qwen4-35b-a3b",
+          "Qwen/Qwen4-35B-A3B"
+        ],
+        "protocols": [
+          "openai-chat",
+          "openai-responses",
+          "anthropic-messages"
+        ],
+        "modality": "text",
+        "verification_tier": "community",
+        "context_length": 262144,
+        "max_output_tokens": 16384,
+        "pricing_nusd": {
+          "input": 80,
+          "cache_read": 5,
+          "cache_write": 80,
+          "output": 450,
+          "long_context_threshold": 0
+        },
+        "supports_tools": true,
+        "supports_reasoning": true,
+        "hardware_hint": {
+          "gpu": "NVIDIA H100 TEE (Phala)",
+          "vram_gb": 80,
+          "quantization": "fp8"
+        },
+        "tee_attestation_url": null,
+        "last_probe_utc": "2026-12-28T22:42:47Z",
+        "probe_age_seconds": 1043,
+        "rolling_passes": 20,
+        "rolling_sample": 20,
+        "reported_ttft_ms": 374,
+        "reported_tokens_per_second": 173.9
+      }
+    ]
+  },
+  "workloads": [
+    {
+      "workload": "Quick chat",
+      "total_input": 1000,
+      "cached_included": 0,
+      "output": 500,
+      "fresh_channel_estimates": {
+        "Qwen/Qwen3-8B": {
+          "nanodollars": 200000,
+          "stroops": 2000
+        },
+        "qwen/qwen4-35b-a3b": {
+          "nanodollars": 305000,
+          "stroops": 3050
+        }
+      }
+    },
+    {
+      "workload": "Code audit",
+      "total_input": 16000,
+      "cached_included": 0,
+      "output": 4000,
+      "fresh_channel_estimates": {
+        "Qwen/Qwen3-8B": {
+          "exclusion": "context"
+        },
+        "qwen/qwen4-35b-a3b": {
+          "nanodollars": 3080000,
+          "stroops": 30800
+        }
+      }
+    },
+    {
+      "workload": "Agent loop",
+      "total_input": 100000,
+      "cached_included": 70000,
+      "output": 15000,
+      "fresh_channel_estimates": {
+        "Qwen/Qwen3-8B": {
+          "exclusion": "context"
+        },
+        "qwen/qwen4-35b-a3b": {
+          "nanodollars": 9500000,
+          "stroops": 95000
+        }
+      }
+    },
+    {
+      "workload": "Agent loop cold",
+      "total_input": 100000,
+      "cached_included": 0,
+      "output": 15000,
+      "fresh_channel_estimates": {
+        "Qwen/Qwen3-8B": {
+          "exclusion": "context"
+        },
+        "qwen/qwen4-35b-a3b": {
+          "nanodollars": 14750000,
+          "stroops": 147500
+        }
+      }
+    }
+  ],
+  "points": [
+    {
+      "source": "https://points.0ai.run/v1/epochs/2026-W53/audit",
+      "epoch": "2026-W53",
+      "status": "active",
+      "summary_computed_utc": "2026-12-28T23:04:31Z",
+      "audit_retrieved_utc": "2026-12-28T23:07:23Z",
+      "audit_hash": "96bed0d1e14e458bbcd605450e22bc880512ebd246722588db58601a4e0c69c0",
+      "summary_matches_audit": true,
+      "index_hash_matches_audit_at_different_capture_times": false,
+      "summary": {
+        "channels": 128,
+        "buyers": 5,
+        "sellers": 2,
+        "spent_stroops": "204166",
+        "protocol_fee_stroops": "5045",
+        "excluded_channels": 128,
+        "excluded_pairs": 0,
+        "forfeited_sellers": 0,
+        "qualifying_protocol_fee_stroops": "0"
+      },
+      "minimum_stroops": "50000",
+      "exclusion_counts": {
+        "micro_channel_spam": 128
+      }
+    },
+    {
+      "source": "https://points.0ai.run/v1/epochs/2026-W52/audit",
+      "epoch": "2026-W52",
+      "status": "finalized",
+      "summary_computed_utc": "2026-12-28T01:00:05Z",
+      "audit_retrieved_utc": "2026-12-28T23:07:23Z",
+      "audit_hash": "c6585633e0badaec1d8abad9a5a165756ed975476f2d632d38b088b2cf6f46be",
+      "summary_matches_audit": true,
+      "index_hash_matches_audit_at_different_capture_times": true,
+      "summary": {
+        "channels": 288,
+        "buyers": 10,
+        "sellers": 2,
+        "spent_stroops": "577729",
+        "protocol_fee_stroops": "14305",
+        "excluded_channels": 287,
+        "excluded_pairs": 0,
+        "forfeited_sellers": 0,
+        "qualifying_protocol_fee_stroops": "1574"
+      },
+      "minimum_stroops": "50000",
+      "exclusion_counts": {
+        "micro_channel_spam": 287
+      }
+    }
+  ],
+  "hour_check": {
+    "generated_utc": "2026-12-29T00:00:18Z",
+    "directory_health": {
+      "ok": true,
+      "protocol_version": 2,
+      "settlement_chain": "stellar-testnet",
+      "probing": true,
+      "testnet_faucet": true,
+      "sellers": 2,
+      "sellers_online": 2,
+      "tunnels": 2,
+      "offerings": {
+        "listed": 2,
+        "pending": 0,
+        "suspended": 0
+      }
+    },
+    "relay_models": 5,
+    "signed_verified_by_prism": 2,
+    "expired_rejected_after_10_min": 2,
+    "same_seller_keys_and_offerings": true,
+    "models": [
+      {
+        "model": "Qwen/Qwen3-8B",
+        "ttft_ms": 536,
+        "reported_tokens_per_second": 30,
+        "probe_utc": "2026-12-28T23:47:17Z",
+        "probe_passes": 20,
+        "probe_sample": 20
+      },
+      {
+        "model": "qwen/qwen4-35b-a3b",
+        "ttft_ms": 390,
+        "reported_tokens_per_second": 78.7,
+        "probe_utc": "2026-12-28T23:57:07Z",
+        "probe_passes": 20,
+        "probe_sample": 20
+      }
+    ]
+  }
+}

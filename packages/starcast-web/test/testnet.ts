@@ -4,7 +4,8 @@
  * `starcast-protocol`. Every transaction needs the right signature and sequence number.
  */
 
-import { InMemoryLedger, createWireDomain as nodeWireDomain } from "@starcast/protocol";
+import { canonicalHashHex, createWireDomain as nodeWireDomain, manifestExpiresAt } from "@starcast/protocol";
+import { IndexedLedger } from "./indexed_ledger.js";
 import {
   Keypair,
   SorobanDataBuilder,
@@ -73,7 +74,7 @@ const scv = {
 };
 
 export class FakeTestnet {
-  readonly ledger = new InMemoryLedger({ domain: nodeWireDomain(config.networkPassphrase, config.channelsContract) });
+  readonly ledger = new IndexedLedger({ domain: nodeWireDomain(config.networkPassphrase, config.channelsContract) });
   readonly accounts = new Map<string, Account>();
   readonly sellers: TestSeller[] = [];
   readonly relay = new FakeRelay();
@@ -87,6 +88,7 @@ export class FakeTestnet {
   /** So many reads of an account still show its last sequence number. */
   staleReads = 0;
   tokenContract: string = config.usdcContract;
+  moduleFrozen = false;
   readonly #landed = new Map<string, Landed>();
 
   readonly fetch = async (url: string | URL | Request, init: RequestInit = {}): Promise<Response> => {
@@ -106,7 +108,7 @@ export class FakeTestnet {
       case config.directoryUrl:
         return this.#directory(target, { ...init, body });
       case config.pointsUrl:
-        return points(target);
+        return this.ledger.history(target) ?? points(target);
       case config.relayUrl:
         return this.relay.respond(target, body);
     }
@@ -255,6 +257,8 @@ export class FakeTestnet {
         });
       case "is_authorized_module":
         return scv.bool(first === config.channelsContract);
+      case "is_module_frozen":
+        return scv.bool(this.moduleFrozen);
       case "is_module_approved":
         return scv.bool(ledger.getBuyer(first as string) !== null && ledger.isModuleApproved(first as string));
       case "get_buyer": {
@@ -390,11 +394,37 @@ export class FakeTestnet {
   #directory(url: URL, init: RequestInit & { body: string }): Promise<Response> | Response {
     const now = Math.floor(Date.now() / 1000);
     const sellers = this.sellers.map((seller) => ({ seller, manifest: seller.manifest() }));
-    if (url.pathname === "/v1/offerings") {
+    if (url.pathname === "/v1/models/history") {
+      const model = url.searchParams.get("model");
+      const pk = url.searchParams.get("seller_id");
+      const rows = sellers.flatMap(({ manifest }, id) =>
+        manifest.offerings.filter(o => o.service_id === model && (!pk || pk === manifest.seller_ed25519_pk)).map(() => ({
+          revision: id + 1, observed_at_unix: manifest.issued_at_unix, service_id: model, seller_id: manifest.seller_ed25519_pk,
+          issued_at_unix: manifest.issued_at_unix, expires_at_unix: manifestExpiresAt(manifest), manifest,
+          manifest_digest: canonicalHashHex(manifest),
+        })));
+      return json({ generated_at_unix: now, settlement_chain: config.chain, source: "signed_publications", service_id: model,
+        observations: rows.reverse(), truncated: false, next_before: null });
+    }
+    if (url.pathname.startsWith("/v1/sellers/")) {
+      const pk = url.pathname.split("/").at(-1);
+      const match = sellers.find(({ seller }) => seller.signer.publicKeyHex === pk);
+      if (!match) return json({ listed: false });
+      const { manifest } = match;
       return json({
-        generated_at_unix: now,
-        offerings: sellers.flatMap(({ manifest }) =>
-          manifest.offerings.map((offering) => ({
+        manifest, seller_id: pk, generated_at_unix: now, expires_at_unix: manifestExpiresAt(manifest),
+        settlement_chain: config.chain, paused: false, online: true, offerings: manifest.offerings.map(offer => ({
+          service_id: offer.service_id, status: "listed", last_probe_at_unix: now, probing: false,
+          over_probe_limit: false, last_failure: null, probe_max_stroops: "100000", last_probe_stroops: "1000",
+          evidence: { busy: false, tools: "untested", probes_total: 10, last_pass_at_unix: now, fresh_until_unix: now + 60,
+            next_probe_at_unix: now + 50 },
+        })),
+      });
+    }
+    if (url.pathname === "/v1/offerings") {
+      const model = url.searchParams.get("model");
+      const offerings = sellers.flatMap(({ manifest }) =>
+          manifest.offerings.filter(o => !model || o.service_id === model).map((offering) => ({
             seller_id: manifest.seller_ed25519_pk,
             offering,
             quality_score: 0.9,
@@ -403,8 +433,9 @@ export class FakeTestnet {
             last_probe_at_unix: now,
             manifest,
           })),
-        ),
-      });
+        );
+      return json({ generated_at_unix: now, snapshot_id: "local-directory", settlement_chain: config.chain,
+        offset: 0, total: offerings.length, next_cursor: null, complete: true, offerings });
     }
     if (url.pathname === "/v1/telemetry/quality") {
       return json({

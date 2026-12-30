@@ -9,7 +9,9 @@ Type=simple
 WorkingDirectory=/opt/starcast-directory/app/packages/starcast-node
 Environment=PATH=/opt/starcast-directory/node22/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=STARCAST_NODE_SECRET_FILE=/etc/starcast-node-phala/seller.secret
-ExecStart=/opt/starcast-directory/node22/bin/node dist/cli.js --config /etc/starcast-node-phala/config.json
+# Only the seller may approve this listing. The binary refuses directory publication without both flags.
+EnvironmentFile=-/etc/starcast-node-phala/release.env
+ExecStart=/opt/starcast-directory/node22/bin/node dist/cli.js --config /etc/starcast-node-phala/config.json --require-state $STARCAST_SELLER_RELEASE_FLAGS
 TimeoutStopSec=90
 Restart=always
 RestartSec=3

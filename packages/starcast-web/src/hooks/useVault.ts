@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
-import type { ReclaimResult } from "../lib/soroban.js";
+import type { ReclaimIntent, ReclaimResult } from "../lib/soroban.js";
+import type { Transfer, TransferStatus } from "../lib/transfers.js";
 import { VaultController, type VaultSnapshot } from "../lib/vault_controller.js";
 import { services } from "./services.js";
 import type { WalletHook } from "./useWallet.js";
@@ -21,14 +22,16 @@ import { usePolling } from "./usePolling.js";
  * It refreshes itself every 20 seconds, after each action, and when `wallet` has finished connecting.
  */
 export interface VaultHook extends VaultSnapshot {
+  checkTransfer: (transfer: Transfer) => Promise<TransferStatus>;
+  clearTransfer: (transfer: Transfer) => void;
   /** From the account into the vault. The first one approves the channels contract as well. */
   deposit: (usdc: number | string) => Promise<boolean>;
   /** From the vault back to the account, up to `availableUsdc`. */
   withdraw: (usdc: number | string) => Promise<boolean>;
   /** Lets this page's session key and the channels contract spend the deposit. */
   approveModule: () => Promise<boolean>;
-  /** For a channel that `settleOpenChannels` reports as `needs_request_close`. Has to be called twice. */
-  reclaimChannel: (channelId: string) => Promise<ReclaimResult | null>;
+  /** Confirm a close request and a timeout refund separately, with a fresh review of each. */
+  reclaimChannel: (intent: ReclaimIntent) => Promise<ReclaimResult | null>;
   refresh: () => Promise<void>;
 }
 
@@ -40,10 +43,16 @@ export function useVault(wallet: Pick<WalletHook, "active" | "isConnecting">): V
   const state = useSyncExternalStore(vault.subscribe, vault.getSnapshot);
   const actions = useMemo(
     () => ({
+      checkTransfer: (transfer: Transfer) => vault.checkTransfer(transfer),
+      clearTransfer: (transfer: Transfer) => vault.clearTransfer(transfer),
       deposit: (usdc: number | string) => vault.deposit(usdc),
       withdraw: (usdc: number | string) => vault.withdraw(usdc),
       approveModule: () => vault.approveModule(),
-      reclaimChannel: (channelId: string) => vault.reclaimChannel(channelId),
+      reclaimChannel: async (intent: ReclaimIntent) => {
+        const result = await vault.reclaimChannel(intent);
+        if (result?.status === "returned" || result?.status === "closed") services().activity.resolved(intent.channelId);
+        return result;
+      },
       refresh: () => vault.refresh(),
     }),
     [vault],

@@ -1,7 +1,8 @@
 /** What `useVault` shows and does: the account's money on the ledger, and the ways in and out. */
 
 import { parseAmount, stroopsToNumber } from "./amounts.js";
-import type { ReclaimResult, StarcastLedger, VaultStatus } from "./soroban.js";
+import type { ReclaimIntent, ReclaimResult, StarcastLedger, VaultStatus } from "./soroban.js";
+import type { Transfer, TransferStatus } from "./transfers.js";
 import { Store } from "./store.js";
 import { ValidationError, errorText } from "./validate.js";
 import { type ActiveWallet, authorizeSession, depositAndAuthorize } from "./wallet.js";
@@ -9,6 +10,7 @@ import { type ActiveWallet, authorizeSession, depositAndAuthorize } from "./wall
 export type VaultAction = "deposit" | "withdraw" | "approve" | "reclaim";
 
 export interface VaultSnapshot {
+  unconfirmed: Transfer[];
   /** In the vault and free to spend or withdraw. Null until it was read, like the other amounts. */
   availableUsdc: number | null;
   /** In the vault and reserved by open channels. What they do not spend comes back. */
@@ -32,6 +34,7 @@ export interface VaultSnapshot {
 }
 
 const EMPTY: VaultSnapshot = {
+  unconfirmed: [],
   availableUsdc: null,
   lockedUsdc: null,
   walletUsdc: null,
@@ -55,7 +58,7 @@ export class VaultController extends Store<VaultSnapshot> {
 
   /** Without a wallet it shows nothing and refuses everything. */
   constructor(ledger: StarcastLedger, wallet: ActiveWallet | null) {
-    super(EMPTY);
+    super({ ...EMPTY, unconfirmed: wallet ? ledger.transfers?.list(wallet.address) ?? [] : [] });
     this.#ledger = ledger;
     this.#wallet = wallet;
   }
@@ -63,7 +66,7 @@ export class VaultController extends Store<VaultSnapshot> {
   async refresh(): Promise<void> {
     if (!this.#wallet) return;
     const read = ++this.#reads;
-    this.set({ loading: true });
+    this.set({ loading: true, unconfirmed: this.#ledger.transfers?.list(this.#wallet.address) ?? [] });
     try {
       const status = await this.#ledger.getVaultStatus(this.#wallet.address);
       if (read !== this.#reads) return;
@@ -73,7 +76,7 @@ export class VaultController extends Store<VaultSnapshot> {
         lockedUsdc: stroopsToNumber(account?.lockedStroops ?? 0n),
         walletUsdc: usdcStroops === null ? null : stroopsToNumber(usdcStroops),
         walletXlm: stroopsToNumber(status.xlmStroops),
-        moduleApproved: status.moduleApproved,
+        moduleApproved: status.moduleApproved === true,
         sessionAuthorized: account?.signingKeyHex === this.#wallet.session.publicKeyHex,
         activeChannels: account?.activeChannels ?? 0,
         status,
@@ -88,9 +91,33 @@ export class VaultController extends Store<VaultSnapshot> {
     }
   }
 
+  async checkTransfer(transfer: Transfer): Promise<TransferStatus> {
+    if (!this.#wallet || this.state.pending) return "unknown";
+    const status = await this.#ledger.checkTransfer(this.#wallet.address, transfer);
+    if (status !== "unknown" && this.state.error === this.#transferError) this.set({ error: null });
+    await this.refresh();
+    return status;
+  }
+
+  #transferError: string | null = null;
+  clearTransfer(transfer: Transfer) {
+    if (!this.#wallet || this.state.pending) return;
+    this.#ledger.transfers?.remove(this.#wallet.address, transfer);
+    if (this.state.error === this.#transferError) this.set({ error: null });
+    void this.refresh();
+  }
+
   /** Moves USDC from the account into the vault, and approves this page's key and the channels contract if needed. */
   async deposit(usdc: number | string): Promise<boolean> {
-    const done = await this.#run("deposit", (wallet) => depositAndAuthorize(this.#ledger, wallet, parseAmount(usdc)));
+    const done = await this.#run("deposit", async wallet => {
+      let deposited = false;
+      try {
+        await depositAndAuthorize(this.#ledger, wallet, parseAmount(usdc), step => { deposited = step === "approving"; });
+      } catch (err) {
+        if (!deposited) throw err;
+        throw new ValidationError("Your deposit went through. Payment approval didn’t finish. Check your balance and retry approval without depositing again.");
+      }
+    });
     return done !== null;
   }
 
@@ -108,12 +135,9 @@ export class VaultController extends Store<VaultSnapshot> {
     return done !== null;
   }
 
-  /**
-   * Gets a reserve back whose seller does not settle. The first call starts a waiting time of about 15
-   * minutes, and a call after that returns the money. Null with an `error` if it failed.
-   */
-  reclaimChannel(channelId: string): Promise<ReclaimResult | null> {
-    return this.#run("reclaim", (wallet) => this.#ledger.reclaimChannel(wallet, channelId));
+  /** Request a close or confirm a refund. Null with an `error` if it failed. */
+  reclaimChannel(intent: ReclaimIntent): Promise<ReclaimResult | null> {
+    return this.#run("reclaim", (wallet) => this.#ledger.reclaimChannel(wallet, intent));
   }
 
   async #run<T>(action: VaultAction, run: (wallet: ActiveWallet) => Promise<T>): Promise<T | null> {
@@ -122,7 +146,7 @@ export class VaultController extends Store<VaultSnapshot> {
       return null;
     }
     if (this.state.pending) {
-      this.set({ error: "Wait for the last transaction first" });
+      this.set({ error: "Wait for the previous transaction to finish." });
       return null;
     }
     this.#isReadError = false;
@@ -130,7 +154,9 @@ export class VaultController extends Store<VaultSnapshot> {
     try {
       return await run(this.#wallet);
     } catch (err) {
-      this.set({ error: errorText(err) });
+      const error = errorText(err);
+      if (action === "deposit" || action === "withdraw") this.#transferError = error;
+      this.set({ error });
       return null;
     } finally {
       // Also after an error: some of it may have gone through.
