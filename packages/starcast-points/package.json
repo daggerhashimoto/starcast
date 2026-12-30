@@ -1,6 +1,7 @@
 {
   "name": "@starcast/points",
   "version": "0.1.0",
+  "license": "GPL-3.0-only",
   "private": true,
   "description": "Weekly loyalty points for Starcast sellers and buyers, from protocol fees paid on-chain, with an anti-wash-trade audit and a read-only leaderboard API",
   "type": "module",

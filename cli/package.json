@@ -1,6 +1,7 @@
 {
   "name": "starcast",
   "version": "0.1.0",
+  "license": "GPL-3.0-only",
   "description": "Buy and sell AI inference by the token, paid in USDC on Stellar, with end-to-end encrypted requests",
   "type": "module",
   "bin": {

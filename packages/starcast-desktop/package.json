@@ -1,6 +1,7 @@
 {
   "name": "@starcast/desktop",
   "version": "0.1.0",
+  "license": "GPL-3.0-only",
   "private": true,
   "description": "Starcast v2 as a small desktop app: the web app in the system's web view, everything else in Rust",
   "type": "module",

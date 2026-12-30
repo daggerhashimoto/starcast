@@ -1,6 +1,7 @@
 {
   "name": "@starcast/directory",
   "version": "0.1.0",
+  "license": "GPL-3.0-only",
   "private": true,
   "description": "Signed directory of Starcast sellers with a tunnel broker for sellers behind NAT and a secret-shopper prober",
   "type": "module",

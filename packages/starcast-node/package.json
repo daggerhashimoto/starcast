@@ -1,6 +1,7 @@
 {
   "name": "@starcast/node",
   "version": "0.1.0",
+  "license": "GPL-3.0-only",
   "private": true,
   "description": "Starcast seller daemon: serves local or remote models to buyers for per-token USDC payments",
   "type": "module",

@@ -1,6 +1,7 @@
 {
   "name": "@starcast/web",
   "version": "0.1.0",
+  "license": "GPL-3.0-only",
   "private": true,
   "description": "Starcast v2 in the browser: wallet, vault, payment channels and end-to-end encrypted chat",
   "type": "module",

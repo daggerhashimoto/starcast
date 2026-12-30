@@ -3,7 +3,7 @@ name = "starcast-desktop"
 version = "0.1.0"
 description = "Starcast v2 as a small desktop app"
 edition = "2024"
-license = "MIT"
+license = "GPL-3.0-only"
 publish = false
 
 # Not part of the workspace of the contracts, whose profiles and lock file have other needs.
