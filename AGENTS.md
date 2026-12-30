@@ -23,7 +23,7 @@ This is Starcast v2. **Everything of v1 lives at the git tag `v1-final`** (`git 
 | `ml/` | Python 3.11 or 3.12, FastAPI, `uv` | The relay: free replies and web search. **Not end-to-end encrypted** |
 | `infra/` | systemd, Node, Bash | What runs on the VPS: units, shims, and `deploy-vps.sh`. No secrets |
 | `scripts/` | Python 3, no packages | Contract deployment, a seller on Colab, and the float audit |
-| `docs/` | Markdown | [SPEC.md](docs/SPEC.md), the protocol, and [RELAY.md](docs/RELAY.md), the relay |
+| `docs/` | Markdown | [ARCHITECTURE.md](docs/ARCHITECTURE.md), [CONTRACTS.md](docs/CONTRACTS.md), [POINTS.md](docs/POINTS.md), [RELAY.md](docs/RELAY.md), [SECURITY.md](docs/SECURITY.md), [SELLERS.md](docs/SELLERS.md), and [SPEC.md](docs/SPEC.md) |
 
 The packages build in this order: protocol, directory, node. Each links to the built files of the one before.
 

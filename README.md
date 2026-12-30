@@ -1,122 +1,125 @@
 # Starcast
 
-An open market for AI inference. Pay by the token in USDC on Stellar, with no account and no subscription, and talk to a seller whose server is the only one that can read your messages.
+An open market for AI inference on Stellar Testnet. Buyers pay sellers per token in Circle's test USDC, with no account and no subscription. XLM covers only network fees and reserves.
 
-- **Buyers** put a few USDC into a contract and use any model on offer, from the web app, the desktop app, or any tool that speaks the OpenAI or Anthropic API. What is not spent can be taken back at any time.
-- **Sellers** run one command next to vLLM, Ollama, LM Studio or SGLang, or in front of a hosted API. No port has to be open.
+![Starcast web app](docs/screenshot.png)
 
-Everything runs on Stellar **Testnet**, with test money.
+## What you can do
 
-## Try it
+**Chat in the browser** at [app.0ai.run](https://app.0ai.run). Start with a one-click browser demo wallet funded on Testnet, connect Freighter, or try free relay replies without a wallet.
 
-**In the browser:** [app.0ai.run](https://app.0ai.run). It starts with a demo wallet, or connects to Freighter.
-
-**From your tools**, with the CLI in this repository (Node 22.12 or newer):
+**Use it from Claude Code, Cursor, Codex, or an OpenAI or Anthropic SDK** through the local CLI proxy. This needs Node 22.12 or newer:
 
 ```bash
 cd cli && npm ci && npm run build && npm link
-starcast init     # makes a wallet, gets test money, and prints what to start next
+starcast init
 ```
 
-The local proxy that `init` sets up then answers Claude Code, Cursor, Codex and the OpenAI SDKs. See [cli/README.md](cli/README.md).
+`starcast init` creates a wallet, gets test funds, deposits USDC, and prints the `starcast proxy` command. The proxy listens on `127.0.0.1` and masks detected API keys, passwords, and private keys before prompts leave your machine. See [cli/README.md](cli/README.md).
 
-**Sell** a model that runs on this machine:
+**Sell a model** from vLLM, Ollama, LM Studio, SGLang, or a hosted API. After linking `starcast` above, build the packages and run:
 
 ```bash
-npm --prefix packages/starcast-protocol ci
-npm --prefix packages/starcast-directory ci
-npm --prefix packages/starcast-node ci
-starcast sell --dry-run     # shows what it found and what it would do
+make build-packages
+starcast sell --dry-run
 starcast sell
 ```
 
+You do not need an open port. Sellers behind NAT receive requests through a WebSocket tunnel to the directory. See [docs/SELLERS.md](docs/SELLERS.md) for node configuration and custom HTTP plugins, or [scripts/README.md](scripts/README.md) to run a seller on a Google Colab GPU.
+
 ## How a reply is paid
 
-```text
-1. deposit   The buyer puts USDC into starcast-deposits, and lets starcast-channels reserve parts of it.
-2. find      The buyer asks a directory for a model, and checks the seller's signed offer.
-3. open      With the first request, the buyer signs a permission to lock an amount for this seller.
-             The seller opens the channel on Stellar.
-4. talk      Request and reply are encrypted between the two. The seller ends with a signed receipt.
-5. pay       The buyer checks the receipt and signs for the total so far. This costs no fee.
-6. settle    The seller cashes in the last signature. The rest goes back to the buyer.
-```
+1. **Deposit.** The buyer puts USDC into `starcast-deposits` and approves `starcast-channels` to lock parts of it. Buyers can withdraw unreserved USDC at any time.
+2. **Find.** The buyer fetches signed seller offers from a directory and checks prices locally.
+3. **Open.** With the first request, the buyer signs a `ReserveAuth` to cap how much this seller may lock. The seller opens the channel on Stellar.
+4. **Talk.** Request and reply stream encrypted between buyer and seller where the seller supports `STARCAST_E2EE_V1` (X25519, AES-256-GCM, 64-byte padded chunks). The seller ends with a signed receipt.
+5. **Pay.** The buyer checks token counts, prices, and hashes against what it sent and received, then signs a cumulative `SpendingAuth` voucher for the total so far. This stays off-chain and costs no Stellar transaction fee. If anything is off, the buyer signs nothing.
+6. **Settle.** The seller submits the latest voucher to close the channel, paying a 2.5% default protocol fee capped at 5% in the contract. Any unspent reserve returns to the buyer.
 
-If the seller disappears, the buyer asks for the channel to be closed and gets everything back once a timeout is over. The full protocol is in [docs/SPEC.md](docs/SPEC.md).
+If a seller disappears, the buyer calls `request_close` and gets the full lock back after the close timeout (15 minutes by default) or after the channel lifetime expires (24 hours by default). Full wire formats and encryption are in [docs/SPEC.md](docs/SPEC.md). System topology, NAT tunneling, probing, and recovery are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Who can read what
 
-| | Seller through a directory | Free relay |
+| | Paid seller | Free relay |
 | :--- | :--- | :--- |
-| Costs | USDC per token | Nothing, within daily limits |
-| Encrypted from you to the seller | Yes, for sellers that support it (`STARCAST_E2EE_V1`). The web app marks them | **No. The relay reads your messages and passes them on to the provider of the model** |
-| Web search | No, as a server would have to read your messages | Yes, but not while a file is attached, so that nothing in it gets into a search |
-| Where | Web app, desktop app, CLI | Web app only |
+| Cost | Test USDC per token, priced in nanodollars and rounded once per channel | Free within daily limits |
+| Encrypted to the seller | Yes, where supported, marked in the app | **No. The relay reads your messages and sends them to its model provider** |
+| Web search | No, because search requires a server to read the query | Yes, turned off whenever a file is attached or part of the chat |
+| Clients | Web app, desktop app, CLI proxy | Web app only |
 
-- **The seller itself always reads your prompt**, because its model has to. Payments and addresses are public on Stellar.
-- **Nothing proves which model answered.** The directory tests sellers with small paid requests and lists those that pass.
-- **Your chats stay with you.** The web app saves them in your browser, encrypted with a key that no script can read out, and exports them as JSON. The desktop app keeps them on your computer, without encryption of its own.
+- **The seller always reads your prompt** so its model can answer. A seller backed by a hosted API passes it on to that provider. Wallet addresses and settlements are public on Stellar.
+- **Nothing on the ledger proves which model answered.** The directory runs small paid test requests and lists sellers that pass.
+- **Storage depends on the app.** The web app saves chats in your browser encrypted with a non-extractable key and exports plain JSON on request. The desktop app keeps keys in the OS keychain and blocks all webview network access, but saves chats as plain text on disk.
 
-More on the relay: [docs/RELAY.md](docs/RELAY.md).
+Threat model and client isolation: [docs/SECURITY.md](docs/SECURITY.md). Free relay details: [docs/RELAY.md](docs/RELAY.md).
 
-## Contracts on Testnet
+## Live on Testnet
 
-Version 2.1, in Rust, without floating-point instructions:
-
-| Contract | ID |
+| Service or contract | Link |
 | :--- | :--- |
-| `starcast-deposits` holds buyers' USDC | [`CBLJACTFZRF45MKTIQADFEMRZZS33RSIHTQCBHLJOPKU467DNNC55ZZO`](https://lab.stellar.org/r/testnet/contract/CBLJACTFZRF45MKTIQADFEMRZZS33RSIHTQCBHLJOPKU467DNNC55ZZO) |
-| `starcast-channels` checks signatures and deadlines | [`CDOZEQTPNEVHP4STVYXHUEN7K2WRNS7UQFJ6I2OIVYR4P7DCKDGRLX4S`](https://lab.stellar.org/r/testnet/contract/CDOZEQTPNEVHP4STVYXHUEN7K2WRNS7UQFJ6I2OIVYR4P7DCKDGRLX4S) |
+| Web app | [app.0ai.run](https://app.0ai.run) |
+| Seller directory | [directory.0ai.run/v1/health](https://directory.0ai.run/v1/health), [offerings](https://directory.0ai.run/v1/offerings) |
+| Points API, no monetary value ([docs](docs/POINTS.md)) | [points.0ai.run/v1/health](https://points.0ai.run/v1/health) |
+| Free relay | [starcast-gateway.0ai.run/api/mpp/info](https://starcast-gateway.0ai.run/api/mpp/info) |
+| `starcast-deposits` v2.1 | [`CBLJACTFZRF45MKTIQADFEMRZZS33RSIHTQCBHLJOPKU467DNNC55ZZO`](https://lab.stellar.org/r/testnet/contract/CBLJACTFZRF45MKTIQADFEMRZZS33RSIHTQCBHLJOPKU467DNNC55ZZO) |
+| `starcast-channels` v2.1 | [`CDOZEQTPNEVHP4STVYXHUEN7K2WRNS7UQFJ6I2OIVYR4P7DCKDGRLX4S`](https://lab.stellar.org/r/testnet/contract/CDOZEQTPNEVHP4STVYXHUEN7K2WRNS7UQFJ6I2OIVYR4P7DCKDGRLX4S) |
+| Circle Testnet USDC, [faucet](https://faucet.circle.com) | [`CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA`](https://lab.stellar.org/r/testnet/contract/CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA) |
 
-Payments are in [Circle's Testnet USDC](https://faucet.circle.com). XLM pays only network fees and reserves.
+Both contracts are `no_std` Rust on `soroban-sdk` 30.0.0. `starcast-channels` holds no funds, adding a new channel module takes both an admin timelock and buyer approval, and CI checks the compiled WASM for floating-point instructions. Storage layout, entrypoints, state transitions, and error codes are in [docs/CONTRACTS.md](docs/CONTRACTS.md).
 
 ## What is in here
 
 ```text
 contracts/
-  starcast-deposits/    Holds the USDC of all buyers
-  starcast-channels/    Payment channels between a buyer and a seller
+  starcast-deposits/    USDC custody and module admission
+  starcast-channels/    Payment channels
 crates/
-  starcast-wire/        The exact bytes that a buyer signs
+  starcast-wire/        Buyer-signed byte formats shared by contracts and clients
 packages/
-  starcast-protocol/    Formats, encryption, metering, receipts and settlement
-  starcast-directory/   Lists and tests sellers, and tunnels to those without an open port
-  starcast-points/      Weekly points for buyers and sellers. They have no monetary value
-  starcast-node/        The seller
-  starcast-web/         The web app
-  starcast-desktop/     The desktop app: Tauri 2, with keys in the system's keychain
-cli/                    init, sell, vault and proxy
-ml/                     The relay for free replies and web search
-infra/                  What runs on our server, and how it is deployed
-scripts/                Contract deployment, a seller on a Colab GPU, and the float audit
-docs/                   The protocol, and the relay
+  starcast-protocol/    Wire codecs, encryption, metering, receipts, and settlement
+  starcast-directory/   Seller listings, prober, and tunnel broker
+  starcast-points/      Weekly points from settled protocol fees
+  starcast-node/        Seller daemon
+  starcast-web/         React 19 web app and desktop page
+  starcast-desktop/     Tauri 2 desktop app, tested on macOS 15.4+ only
+cli/                    init, sell, vault, and proxy
+ml/                     FastAPI relay for free replies and web search
+infra/                  VPS systemd units, shims, and deploy script
+scripts/                Contract deployment, Colab GPU seller, and float audit
+docs/                   ARCHITECTURE, CONTRACTS, POINTS, RELAY, SECURITY, SELLERS, SPEC, and screenshot.png
 ```
 
 ## Build and test
 
-You need Node 22.12 or newer, Rust with the target `wasm32v1-none`, `stellar-cli` 30.0.1, and Python 3.11 or 3.12 with [uv](https://docs.astral.sh/uv/).
+For the full offline suite, also install Rust with `rustup target add wasm32v1-none`, `stellar-cli` (`cargo install --locked stellar-cli --version 30.0.1`), and Python 3.11 or 3.12 with [uv](https://docs.astral.sh/uv/).
 
 ```bash
 (cd ml && uv sync --frozen)
 make check-all
 ```
 
-This runs every offline check: contracts, packages, web app, CLI, relay and scripts. Each has a target of its own, such as `make check-cli`. Two are not part of it:
+`make check-all` checks the Rust contracts, packages, web app, CLI, relay, and scripts with no wallet or network needed. With Node alone, run `make check-packages check-web check-cli`.
+
+Browser and desktop checks run separately:
 
 ```bash
 (cd packages/starcast-web && npx playwright install chromium)
-make check-web-browser    # the web app and the desktop page in Chromium
-make check-desktop        # the desktop app, which needs what Tauri needs
+make check-web-browser
+make check-desktop
 ```
 
-To work on the web app, start it with `npm run dev` in `packages/starcast-web`. To build the desktop app, run `npm ci && npm run build` in `packages/starcast-desktop`, after `npm ci` in `packages/starcast-web`.
+Run the web app locally with `cd packages/starcast-web && npm ci && npm run dev`. Build the desktop app with `cd packages/starcast-desktop && npm ci && npm run build` after `npm ci` in `packages/starcast-web`.
 
-[AGENTS.md](AGENTS.md) has the rules that changes must keep, for people as well as for coding agents.
+[AGENTS.md](AGENTS.md) lists the invariants and checks for changes.
 
-## Starcast v1
+## Earlier version
 
-The first version had verified model weights with fraud proofs, and a vault shared by several providers. Its contracts, web app, CLI commands and documents are at the git tag `v1-final`:
+The git tag `v1-final` holds Starcast v1, which used verified model weights with fraud proofs and a shared vault across providers:
 
 ```bash
 git checkout v1-final
 ```
+
+## License
+
+GNU General Public License v3.0. See [LICENSE](LICENSE).
