@@ -1,0 +1,19 @@
+[Unit]
+Description=Starcast v2 Spend-Capped Open Models HTTP Shim
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/starcast-node-open-models/env
+Environment=SHIM_HOST=127.0.0.1
+Environment=SHIM_PORT=8397
+Environment=SHIM_MAX_DAILY_REQUESTS=1000
+Environment=SHIM_MAX_DAILY_USD=0.25
+Environment=SHIM_STATE_DIR=/var/lib/starcast-open-models-shim
+ExecStart=/opt/starcast-directory/node22/bin/node /opt/starcast-directory/open-models-shim.mjs
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

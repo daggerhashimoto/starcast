@@ -2,8 +2,9 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { DirectoryHook, DirectoryOffering, FreeRelayHook, RelayModel } from "../hooks/index.js";
 import { services } from "../hooks/services.js";
 import { ACTIVITY_PREFIX } from "../lib/chat_history.js";
-import { byModel, evaluateMarket, exactUsdc, exclusion, type MarketRow, providerName,
+import { byModel, evaluateMarket, exactUsdc, exclusion, type MarketRow, pricePlan, providerName,
   restrictions, SHORT_CHAT } from "../lib/market.js";
+import { filterMainnetModels, MAINNET_ONLY_MODELS, type MainnetOnlyModel } from "../lib/mainnet_catalog.js";
 import { FILTERS, MARKET_SOURCES, type Filter, type MarketLink, type Route, marketLink, publicLink, rulesFor } from "../lib/navigation.js";
 import { CostEstimator, editPlan, readPlan } from "./CostEstimator.js";
 import { useOfferTime } from "./clock.js";
@@ -13,7 +14,7 @@ import { matches, relayMatches } from "./ModelPicker.js";
 import { NodeDrawer } from "./NodeDrawer.js";
 import { PriceSpeed } from "./PriceSpeed.js";
 import { freeChoices } from "./relayWords.js";
-import { FreeModelRow, freeSavedId, SaveModel } from "./RelayModels.js";
+import { FreeModelRow, freeSavedId, isUncensoredOffering, SaveModel, UncensoredBadge } from "./RelayModels.js";
 import { Icon } from "./StarcastIcon.js";
 import { CopyButton, Notice, Refresh, SearchField, Spinner } from "./ui.js";
 
@@ -241,6 +242,9 @@ export function Models({ route, switchSection, relay, directory, telemetry, sele
       (list !== "saved" || saved.includes(freeSavedId(item))) &&
       (!wanted.includes("Reasoning") || item.takesEffort) && (!wanted.includes("Tools") || item.takesTools))
     : [];
+  const showMainnet = !model && !free && !error && !route.invalid && (list === "all" || list === "paid") &&
+    (paidRows.length > 0 || freeRows.length > 0) && !!plan;
+  const mainnetRows = showMainnet ? filterMainnetModels(MAINNET_ONLY_MODELS, visibleSearch, wanted) : [];
   const rows = sorted([...paidRows, ...freeRows], order, telemetry, !!model);
   const busy = (!free && loading) || (includeFree && relay.loading);
   const onlyFreeRows = free || (freeRows.length > 0 && !paidRows.length);
@@ -456,6 +460,27 @@ export function Models({ route, switchSection, relay, directory, telemetry, sele
           </table>}
           {rows.length > limit && <button className="btn more-rows" onClick={showMore}>
             Show {Math.min(PAGE, rows.length - limit)} more</button>}
+          {mainnetRows.length > 0 && plan && <section className="mainnet-section" aria-labelledby="mainnet-only-title">
+            <div className="mainnet-head">
+              <h2 id="mainnet-only-title">Mainnet only</h2>
+              <span>Locked until Mainnet launches · USDC per 1M tokens</span>
+            </div>
+            <table className="mainnet-table" aria-label="Mainnet only catalog">
+              <thead><tr>
+                <th scope="col">Model</th>
+                <th scope="col">Est. cost</th>
+                <th scope="col">Context</th>
+                <th scope="col">Input</th>
+                <th scope="col">Output</th>
+                <th scope="col">Capabilities</th>
+                <th aria-label="Status" scope="col" />
+              </tr></thead>
+              <tbody>
+                {mainnetRows.map(item => <MainnetRow key={item.service_id} item={item}
+                  quote={pricePlan(plan, item.pricing_nusd)} />)}
+              </tbody>
+            </table>
+          </section>}
           {model && example && <p className="model-fit">
             {rows.length === 1 ? "Only one seller matches. If they go offline, your request stops." :
               "Each chat stays with one seller. Tools can switch to other sellers you approve. Some sellers share equipment or an owner."}
@@ -509,6 +534,30 @@ export function Models({ route, switchSection, relay, directory, telemetry, sele
   );
 }
 
+function MainnetRow({ item, quote }: { item: MainnetOnlyModel; quote: ReturnType<typeof pricePlan> }) {
+  return (
+    <tr className="mainnet-row" aria-disabled="true">
+      <th scope="row">
+        <span className="mainnet-name">{item.service_id}{item.is_uncensored && <UncensoredBadge />}</span>
+        <small>Paid tier · Mainnet only</small>
+      </th>
+      <td data-title="Est. cost" className="mainnet-price">{exactUsdc(quote.expectedStroops)}</td>
+      <td data-title="Context">{compact(item.context_length)}</td>
+      <td data-title="Input">{rate(item.pricing_nusd.input)}</td>
+      <td data-title="Output">{rate(item.pricing_nusd.output)}</td>
+      <td data-title="Capabilities" className="mainnet-caps">
+        <div>
+          {item.supports_tools && <span className="badge">Tools</span>}
+          {item.supports_reasoning && <span className="badge">Reasoning</span>}
+        </div>
+      </td>
+      <td className="row-action">
+        <button type="button" className="btn compact" disabled>Mainnet only</button>
+      </td>
+    </tr>
+  );
+}
+
 function Row({ row: { item, quote }, modelLabel, count, chosen, detail, paused, now, open, chat, saved, toggle }: {
   row: MarketRow; modelLabel: string; count: number; chosen: boolean; detail: boolean; paused: boolean; now: number;
   open: () => void; chat: () => void; saved: boolean; toggle: () => void;
@@ -529,6 +578,7 @@ function Row({ row: { item, quote }, modelLabel, count, chosen, detail, paused, 
           aria-label={detail ? `Details of seller ${label}` : `Details of ${offering.service_id}`}
           aria-description={detail ? item.sellerAddress : undefined}
           aria-current={chosen} onClick={open}>{label}{chosen && <Icon name="check" size={14} />}<Icon name="down" size={13} className="row-chevron" /></button>
+        {isUncensoredOffering(offering) && <UncensoredBadge />}
         {summary && <small>{summary}{stale && <span className="mobile-freshness warning"> · {freshness}</span>}</small>}
       </th>
       <td data-title="Est. cost" className="task-price">{exactUsdc(quote.expectedStroops)}

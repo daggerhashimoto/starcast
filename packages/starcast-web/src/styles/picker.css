@@ -25,20 +25,20 @@
 .sc-model-menu[data-overlay] { overflow: hidden auto; }
 .sc-model-menu[data-overlay] .menu-list { min-height: 104px; }
 .sc-model-menu[data-overlay] .model-menu-foot button { display: inline-flex; padding-inline: 10px; min-height: 40px; }
-.pick-group + .pick-group { margin-top: 8px; }
+.pick-group + .pick-group, .pick-group + .mainnet-group { margin-top: 8px; }
 /* Who can read along stays in sight while its models scroll by. */
 .pick-label { position: sticky; z-index: 1; top: 0; display: flex; align-items: baseline; gap: 2px 8px; padding: 7px 10px 5px; font-size: var(--t2); background: var(--menu); }
 .pick-label strong { font-weight: var(--medium); white-space: nowrap; }
 .pick-label small { color: var(--muted); font-size: var(--t2); }
 .pick-label .pick-unit { margin-left: auto; text-align: right; }
-.sc-pick { display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; align-items: center; gap: 1px 8px; width: 100%; padding: 8px 10px; color: var(--muted); font-size: var(--t2); text-align: left; border-radius: var(--r1); }
+.sc-pick, .mainnet-pick { display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; align-items: center; gap: 1px 8px; width: 100%; padding: 8px 10px; color: var(--muted); font-size: var(--t2); text-align: left; border-radius: var(--r1); }
 .sc-pick:enabled:hover { background: var(--hover); }
 .sc-pick[aria-pressed="true"], .effort-level[aria-pressed="true"] { background: var(--tint); }
 .sc-pick:focus-visible { outline-offset: -2px; }
-.sc-pick:disabled { opacity: 1; }
-.sc-pick:disabled > :not(.pick-badges) { opacity: .6; }
+.sc-pick:disabled, .mainnet-pick:disabled { opacity: 1; cursor: not-allowed; }
+.sc-pick:disabled > :not(.pick-badges), .mainnet-pick:disabled > :not(.pick-badges) { opacity: .6; }
 .pick-mark { display: grid; place-items: center; color: var(--accent); }
-.sc-pick .pick-mark { grid-area: 1 / 1; }
+.sc-pick .pick-mark, .mainnet-pick .pick-mark { grid-area: 1 / 1; }
 .pick-name { grid-column: 2; color: var(--text); font-size: var(--t3); font-weight: var(--medium); overflow-wrap: anywhere; }
 .pick-facts { grid-column: 2; display: flex; flex-wrap: wrap; gap: 0 12px; }
 .pick-facts > span { overflow-wrap: anywhere; }

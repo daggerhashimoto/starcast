@@ -188,7 +188,7 @@ export function readRelayInfo(value: unknown): RelayInfo {
         contextTokens: readInteger(model.max_context_tokens, "model.max_context_tokens", 1_024),
         guest,
         wallet,
-        isUncensored: model.is_abliterated === true || /uncensored|abliterated/i.test(name),
+        isUncensored: model.is_abliterated === true || /uncensored|abliterated|obliterated/i.test(name),
         takesEffort: model.supports_reasoning_effort === true,
         takesTools: model.supports_tools === true,
         canSearch: search !== null && model.supports_tools === true,

@@ -1,23 +1,27 @@
 import { useState } from "react";
 import { exclusion, restrictions } from "../lib/market.js";
+import { MAINNET_ONLY_MODELS, mainnetMatches } from "../lib/mainnet_catalog.js";
 import type { DirectoryHook, DirectoryOffering, FreeRelayHook, RelayModel, V2ChatHook } from "../hooks/index.js";
 import { hasTeeLink, scoreOf, type Telemetry } from "./fleet.js";
 import { compact, gpuName, hardware, number, percent, providerSource, rate, shorten } from "./format.js";
 import { useOfferTime } from "./clock.js";
 import { Popup } from "./Popup.js";
 import { Icon } from "./StarcastIcon.js";
-import { RelayAbilities } from "./RelayModels.js";
+import { isUncensoredOffering, RelayAbilities, UncensoredBadge } from "./RelayModels.js";
 import { daily, freeChoices, RELAY_LABEL, replyLimit } from "./relayWords.js";
 import { Refresh, SearchField, Spinner, Toggle } from "./ui.js";
 
 export function matches(item: DirectoryOffering, search: string) {
   const { offering, sellerAddress, sellerPk } = item;
-  const text = [offering.service_id, ...offering.aliases, sellerAddress, sellerPk, hardware(item)].join(" ");
+  const text = [
+    offering.service_id, ...offering.aliases, sellerAddress, sellerPk, hardware(item),
+    isUncensoredOffering(offering) ? "uncensored abliterated" : "",
+  ].join(" ");
   return text.toLowerCase().includes(search.trim().toLowerCase());
 }
 
 export const relayMatches = (model: RelayModel, search: string) =>
-  `${model.name} ${model.model} free relay`.toLowerCase().includes(search.trim().toLowerCase());
+  `${model.name} ${model.model} free relay ${model.isUncensored ? "uncensored abliterated" : ""}`.toLowerCase().includes(search.trim().toLowerCase());
 
 /** What the signed listing says it can do. Encryption has a badge of its own. */
 export function Capabilities({ item }: { item: DirectoryOffering }) {
@@ -27,6 +31,7 @@ export function Capabilities({ item }: { item: DirectoryOffering }) {
       {hasTeeLink(item) && <span className="badge" title="The seller supplied this hardware report. Starcast hasn’t verified it.">Hardware report</span>}
       {offering.supports_reasoning && <span className="badge">Reasoning</span>}
       {offering.supports_tools === true && !["failed", "unsupported"].includes(item.evidence?.tools ?? "") && <span className="badge">Tools</span>}
+      {isUncensoredOffering(offering) && <UncensoredBadge />}
     </>
   );
 }
@@ -75,6 +80,7 @@ export function ModelPicker({ chat, relay, directory, telemetry }: ModelPickerPr
       </span>
       {relayModel ? <span className="toggle-hardware">Free</span> : model?.offering.hardware_hint &&
         <span className="toggle-hardware">{gpuName(model)}</span>}
+      {(relayModel?.isUncensored || (model && isUncensoredOffering(model.offering))) && <UncensoredBadge />}
       {model && !model.isReachable && <span className="badge warning">Unreachable</span>}
       <Icon name="down" size={12} className="caret" />
     </>}>
@@ -90,6 +96,9 @@ function ModelMenu({ chat, relay, directory, telemetry, close }: ModelPickerProp
   const free = freeChoices(relay).filter(item => relayMatches(item, query));
   const now = useOfferTime(offerings);
   const found = choices(offerings.filter(item => matches(item, query)), chat.requireE2ee, order, telemetry, now);
+  const mainnet = (offerings.length > 0 || free.length > 0)
+    ? MAINNET_ONLY_MODELS.filter(item => mainnetMatches(item, query))
+    : [];
 
   return (
     <>
@@ -146,6 +155,30 @@ function ModelMenu({ chat, relay, directory, telemetry, close }: ModelPickerProp
             )}
           </div>
         )}
+        {mainnet.length > 0 && (
+          <div className="mainnet-group" role="group" aria-label="Paid · Mainnet only">
+            <div className="pick-label">
+              <strong>Paid · Mainnet only</strong>
+              <small className="pick-unit">USDC per 1M tokens</small>
+            </div>
+            {mainnet.map(item => (
+              <button type="button" key={item.service_id} className="mainnet-pick" disabled>
+                <span className="pick-mark" />
+                <strong className="pick-name">{item.service_id}</strong>
+                <span className="pick-price">{rate(item.pricing_nusd.output)} out</span>
+                <span className="pick-facts">
+                  <span>Mainnet only</span>
+                  <span className="pick-context">{compact(item.context_length)} context</span>
+                </span>
+                <span className="pick-secondary">{rate(item.pricing_nusd.input)} in</span>
+                <span className="pick-badges">
+                  <span className="badge">Mainnet only</span>
+                  {item.is_uncensored && <UncensoredBadge />}
+                </span>
+              </button>
+            ))}
+          </div>
+        )}
         {found.length + free.length === 0 && (
           <p className="menu-note">{directory.loading ? <><Spinner />Checking sellers’ offers…</> :
             query ? "No matches. Try another model or seller." : directory.error ?? "No models are available right now."}</p>
@@ -197,8 +230,9 @@ function Pick({ item, order, score, chosen, blocked, choose }: {
         <span className="pick-context">{compact(offering.context_length)} context</span>
       </span>
       {!blocked && <span className="pick-secondary">{order === "Price" ? `${rate(prices.input)} in` : order === "Speed" ? success : speed}</span>}
-      {(!isReachable || blocked) && (
+      {(!isReachable || blocked || isUncensoredOffering(offering)) && (
         <span className="pick-badges">
+          {isUncensoredOffering(offering) && <UncensoredBadge />}
           {!isReachable && <span className="badge warning">This browser can’t reach the seller</span>}
           {blocked && isReachable && <span className="badge warning">{blocked}</span>}
         </span>

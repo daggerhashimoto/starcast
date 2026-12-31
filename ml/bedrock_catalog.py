@@ -649,6 +649,46 @@ OPEN_MODELS: Tuple[BedrockModelSpec, ...] = (
         "llama-3.3-70b-abliterated", "huihui-ai/Llama-3.3-70B-Instruct-abliterated", "Llama 3.3 70B Abliterated",
         (0.65, 0.75), 32_768, FreeLimits(8, 1_024, 35, 2_048),
     ),
+    _open_model(
+        "open-deepseek-v4-flash", "deepseek-ai/DeepSeek-V4-Flash", "DeepSeek V4 Flash",
+        (0.14, 0.28), 262_144, FreeLimits(25, 2_048, 120, 4_096),
+        provider="DeepSeek", is_abliterated=False,
+    ),
+    _open_model(
+        "open-deepseek-v4.1-flash", "deepseek-ai/DeepSeek-V4.1-Flash-1214", "DeepSeek V4.1 Flash",
+        (0.10, 0.60), 1_048_576, FreeLimits(20, 2_048, 100, 4_096),
+        provider="DeepSeek", is_abliterated=False, supports_tools=False,
+    ),
+    _open_model(
+        "open-glm-5.3-flash", "zai-org/GLM-5.3-Flash", "GLM-5.3-Flash",
+        (0.15, 0.50), 262_144, FreeLimits(20, 2_048, 100, 4_096),
+        provider="Z.AI", is_abliterated=False,
+    ),
+    _open_model(
+        "open-qwen3.8-flash-next", "Qwen/Qwen3.8-Flash-Next", "Qwen3.8 Flash Next",
+        (0.15, 0.50), 262_144, FreeLimits(20, 2_048, 100, 4_096),
+        provider="Qwen", is_abliterated=False,
+    ),
+    _open_model(
+        "open-qwen3-coder-next", "Qwen/Qwen3-Coder-Next", "Qwen3 Coder Next",
+        (0.16, 1.15), 32_768, FreeLimits(12, 1_536, 60, 3_072),
+        provider="Qwen", is_abliterated=False,
+    ),
+    _open_model(
+        "open-qwen4-35b-a3b", "Qwen/Qwen4-35B-A3B", "Qwen4 35B-A3B",
+        (0.06, 0.36), 1_048_576, FreeLimits(25, 2_048, 120, 4_096),
+        provider="Qwen", is_abliterated=False, supports_tools=False,
+    ),
+    _open_model(
+        "open-gemma-4-31b", "google/gemma-4-31B-it", "Gemma 4 31B",
+        (0.12, 0.36), 262_144, FreeLimits(25, 2_048, 120, 4_096),
+        provider="Google", is_abliterated=False,
+    ),
+    _open_model(
+        "open-gpt-oss-120b", "openai/gpt-oss-120b", "GPT-OSS 120B",
+        (0.15, 0.60), 131_072, FreeLimits(20, 2_048, 100, 4_096),
+        provider="OpenAI", is_abliterated=False, supports_tools=False,
+    ),
 )
 
 DIRECT_PROVIDER_CATALOGS: Dict[str, Tuple[BedrockModelSpec, ...]] = {

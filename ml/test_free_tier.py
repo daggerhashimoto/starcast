@@ -123,7 +123,7 @@ def test_only_models_that_say_so_are_free() -> None:
     with relay(OPENAI_API_KEY="sk-test-openai-key", STARCAST_BEDROCK_ENABLED="1") as client:
         info = client.get("/api/mpp/info").json()
         listed = {m["id"]: m for m in info["models"]}
-        assert len(listed) == len(info["models"]) == 3 + 7 + 17  # no alias clash with Bedrock or OpenAI
+        assert len(listed) == len(info["models"]) == 3 + len(cat.OPEN_MODELS) + 17  # no alias clash with Bedrock or OpenAI
         assert {m for m, entry in listed.items() if entry["free_tier_enabled"]} == {
             m.alias for m in cat.OPEN_MODELS
         }
@@ -442,7 +442,8 @@ def test_host_is_never_named() -> None:
             clean(events(ask(client, model.alias)))
             clean(client.post("/api/mpp/stream", json={"model": model.alias, "prompt": "Hi"}).text)
         makers = {m["id"]: m["provider"] for m in client.get("/api/mpp/info").json()["models"]}
-        assert makers.pop(GLM) == "Z.AI" and set(makers.values()) == {"Open community"}
+        assert makers[GLM] == "Z.AI"
+        assert set(makers.values()) <= {"Z.AI", "DeepSeek", "Qwen", "Google", "OpenAI", "Open community"}
 
     signed = {"error": {"message": "Featherless is busy, see https://featherless.ai/docs. Ask hello@featherless.ai"}}
     for status in (301, 400, 401, 402, 403, 404, 418, 422, 429, 500, 503):

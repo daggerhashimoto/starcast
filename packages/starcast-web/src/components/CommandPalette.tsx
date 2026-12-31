@@ -9,6 +9,7 @@ import { freeChoices } from "./relayWords.js";
 import { gpuName, gpuSpecs, number, providerSource, shorten } from "./format.js";
 import { fuzzyScore } from "./fuzzy.js";
 import { Icon, type IconName } from "./StarcastIcon.js";
+import { isUncensoredOffering, UncensoredBadge } from "./RelayModels.js";
 import { Encryption, RelayBadge, useModal } from "./ui.js";
 
 interface Command {
@@ -60,12 +61,13 @@ export function CommandPalette({
       group: "Switch model",
       label: item.offering.service_id,
       seller: item.sellerAddress,
-      keywords: `${item.sellerAddress} ${item.sellerPk} ${item.offering.aliases.join(" ")} ${gpuName(item)} ${gpuSpecs(item)} ${hasTeeLink(item) ? "tee" : ""}`,
+      keywords: `${item.sellerAddress} ${item.sellerPk} ${item.offering.aliases.join(" ")} ${gpuName(item)} ${gpuSpecs(item)} ${hasTeeLink(item) ? "tee" : ""} ${isUncensoredOffering(item.offering) ? "uncensored abliterated" : ""}`,
       icon: "model",
       isCurrent: item.id === chat.selectedOffering?.id,
       handoff: "Switching sellers starts a new chat. Your earlier messages stay here.",
       detail: (
         <>
+          {isUncensoredOffering(item.offering) && <UncensoredBadge />}
           {(item.offering.hardware_hint || providerSource(item)) && <span className="command-hardware">{gpuName(item)}</span>}
           <Encryption active={item.supportsE2ee} />
         </>
@@ -85,12 +87,13 @@ export function CommandPalette({
         id: `model:${model.id}`,
         group: "Switch model",
         label: model.name,
-        keywords: `${model.model} free relay no wallet ${model.canSearch ? "web search" : ""}`,
+        keywords: `${model.model} free relay no wallet ${model.canSearch ? "web search" : ""} ${model.isUncensored ? "uncensored abliterated" : ""}`,
         icon: "relay",
         isCurrent: model.id === chat.relayModel?.id,
         handoff: "Free replies start a separate chat.",
         detail: (
           <>
+            {model.isUncensored && <UncensoredBadge />}
             <span className="command-hardware">{allowance ? `${number(allowance.dailyTurns)} a day` : "Needs a wallet"}</span>
             <RelayBadge />
           </>

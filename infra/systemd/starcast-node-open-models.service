@@ -1,0 +1,19 @@
+[Unit]
+Description=Starcast v2.1 Open Models Hosted Seller Node (Testnet spend-capped)
+After=network-online.target starcast-directory.service starcast-open-models-shim.service
+Wants=network-online.target
+Requires=starcast-open-models-shim.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/starcast-directory/app/packages/starcast-node
+Environment=PATH=/opt/starcast-directory/node22/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=STARCAST_NODE_SECRET_FILE=/etc/starcast-node-open-models/seller.secret
+EnvironmentFile=-/etc/starcast-node-open-models/release.env
+ExecStart=/opt/starcast-directory/node22/bin/node dist/cli.js --config /etc/starcast-node-open-models/config.json --require-state $STARCAST_SELLER_RELEASE_FLAGS
+TimeoutStopSec=90
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

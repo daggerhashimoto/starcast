@@ -3,13 +3,24 @@ import { compact, number } from "./format.js";
 import { daily } from "./relayWords.js";
 import { Icon } from "./StarcastIcon.js";
 
+const UNCENSORED_PATTERN = /uncensored|abliterated|obliterated/i;
+
+export function isUncensoredOffering(offering: { service_id: string; aliases?: readonly string[] }): boolean {
+  return UNCENSORED_PATTERN.test(offering.service_id) ||
+    Boolean(offering.aliases?.some(alias => UNCENSORED_PATTERN.test(alias)));
+}
+
+export function UncensoredBadge() {
+  return <span className="badge badge-uncensored" title="Modified to decline fewer requests">Uncensored</span>;
+}
+
 /** What the relay says a free model can do. */
-export function RelayAbilities({ model }: { model: RelayModel }) {
+export function RelayAbilities({ model, showUncensored = true }: { model: RelayModel; showUncensored?: boolean }) {
   return (
     <>
       {model.canSearch && <span className="badge">Web search</span>}
       {model.takesEffort && <span className="badge">Reasoning</span>}
-      {model.isUncensored && <span className="badge" title="Modified to decline fewer requests">Uncensored</span>}
+      {showUncensored && model.isUncensored && <UncensoredBadge />}
     </>
   );
 }
@@ -36,7 +47,7 @@ export function FreeModelRow({ model, relay, chosen, saved, toggle, startChat }:
   return (
     <tr className="free-row" data-chosen={chosen}>
       <th scope="row">
-        <span className="free-name">{model.name}{chosen && <Icon name="check" size={14} />}</span>
+        <span className="free-name">{model.name}{chosen && <Icon name="check" size={14} />}{model.isUncensored && <UncensoredBadge />}</span>
         <small>{quota ? `${number(quota.turnsLeft)} left today` : daily(allowance)}</small>
       </th>
       <td className="task-price" data-title="Cost">Free</td>
@@ -44,7 +55,7 @@ export function FreeModelRow({ model, relay, chosen, saved, toggle, startChat }:
       <td colSpan={4} className="free-details">
         <div>
           {allowance && <span className="reply-size">{number(allowance.maxTokens)} tokens<span> per reply</span></span>}
-          <RelayAbilities model={model} />
+          <RelayAbilities model={model} showUncensored={false} />
         </div>
       </td>
       <td className="row-action">

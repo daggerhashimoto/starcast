@@ -7,6 +7,7 @@ import {
   SHORT_CHAT, evaluateMarket, exactUsdc, matchedSavings, planUsage, pricePlan,
   processorLabel, processorPath, providerName, receiptProvider, restrictions, type Requirements, type TokenPlan,
 } from "../src/lib/market.js";
+import { filterMainnetModels, MAINNET_ONLY_MODELS } from "../src/lib/mainnet_catalog.js";
 import { type PricingNusd, ZERO_USAGE, maxTurnNanodollars, turnNanodollars } from "../src/lib/metering.js";
 import { offering } from "./support.js";
 import { FakeTestnet, config } from "./testnet.js";
@@ -172,6 +173,22 @@ describe("shared buyer acceptance cases", () => {
       [{ ...ref, pricing: { ...pricing, input: 0 } }]]) assert.equal(matchedSavings([turn], r).basisPoints, null);
     assert.deepEqual(matchedSavings([turn, { ...turn, serviceId: "different" }], [ref]),
       { matched: 1, total: 2, baseline: 8_000n, actual: 10_000n, difference: -2_000n, basisPoints: -2_500n });
+  });
+
+  test("mainnet-only catalog uses exact upstream rates and filters by search and capabilities", () => {
+    assert.equal(MAINNET_ONLY_MODELS.length, 5);
+    for (const model of MAINNET_ONLY_MODELS) {
+      assert.ok(model.pricing_nusd.input > 0 && model.pricing_nusd.output > 0);
+      assert.equal(model.pricing_nusd.cache_read, model.pricing_nusd.input);
+      assert.equal(model.pricing_nusd.cache_write, model.pricing_nusd.input);
+      assert.ok(pricePlan(SHORT_CHAT, model.pricing_nusd).expectedStroops > 0n);
+    }
+    assert.deepEqual(filterMainnetModels(MAINNET_ONLY_MODELS, "glm-5.4", []).map(m => m.service_id), ["zai-org/GLM-5.4"]);
+    assert.deepEqual(filterMainnetModels(MAINNET_ONLY_MODELS, "uncensored", []).map(m => m.service_id),
+      ["OBLITERATUS/Qwen3.8-27B-OBLITERATED"]);
+    assert.equal(filterMainnetModels(MAINNET_ONLY_MODELS, "", ["Tools"]).length, 4);
+    assert.equal(filterMainnetModels(MAINNET_ONLY_MODELS, "", ["Reasoning"]).length, 4);
+    assert.equal(filterMainnetModels(MAINNET_ONLY_MODELS, "", ["Local"]).length, 0);
   });
 });
 
